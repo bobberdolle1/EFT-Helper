@@ -461,6 +461,11 @@ func bridge(ctx context.Context, host string) error {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	radioCfg := defaultRadioConfig()
+	if radioCfg.SSHHost == "" {
+		radioCfg.SSHHost = host
+	}
+	startRadioInBackground(ctx, radioCfg)
 	remoteBin := env("EFT_REMOTE_BIN", ".local/bin/eft-shtab")
 	for ctx.Err() == nil {
 		cmd := exec.CommandContext(ctx, "ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=6", "-oServerAliveInterval=20", "-oServerAliveCountMax=2", host, remoteBin+" relay")
