@@ -638,13 +638,17 @@ var eftMapNameAliases = map[string]string{
 	"terminal":                 "terminal",
 	"терминал":                 "terminal",
 	"65cc8f81a9aac3e77d0cfd3e": "terminal",
-	// End of the Line: names only; no calibrated projection.
-	"endoftheline":    "end-of-the-line",
-	"end-of-the-line": "end-of-the-line",
-	"end_of_the_line": "end-of-the-line",
-	"end of the line": "end-of-the-line",
-	"eotl":            "end-of-the-line",
-	"конечная":        "end-of-the-line",
+	// End of the Line: map detection only; no calibrated projection.
+	"6abfb97d7cf98258c40ebf11": "end-of-the-line",
+	"end_of_line":              "end-of-the-line",
+	"endofline":                "end-of-the-line",
+	"конец пути":               "end-of-the-line",
+	"endoftheline":             "end-of-the-line",
+	"end-of-the-line":          "end-of-the-line",
+	"end_of_the_line":          "end-of-the-line",
+	"end of the line":          "end-of-the-line",
+	"eotl":                     "end-of-the-line",
+	"конечная":                 "end-of-the-line",
 }
 
 // normalizeEFTMap converts BSG internal location codes (bigmap, Sandbox_high, TarkovStreets,

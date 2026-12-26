@@ -159,6 +159,8 @@ const shareEnvLines = [
 if (CLOUDFLARED_TUNNEL_TOKEN) {
   shareEnvLines.push(`CLOUDFLARED_TUNNEL_TOKEN=${CLOUDFLARED_TUNNEL_TOKEN}`);
 }
+const publicHealth = serverTunnel || CLOUDFLARED_TUNNEL_TOKEN ? `${parsedPortal.origin}/healthz` : '';
+if (publicHealth) shareEnvLines.push(`PUBLIC_HEALTH_URL=${publicHealth}`);
 
 console.log(`==> [3/6] Preparing remote directories, env files, and pre-deploy backup on ${host}...`);
 ssh('set -eu; umask 077; mkdir -p .local/bin .config/systemd/user; install -d -m700 .config/eft-shtab .local/share/eft-shtab .local/share/eft-shtab/backup');
@@ -259,5 +261,19 @@ else
   systemctl --user start eft-share
 fi` : 'systemctl --user disable --now eft-share'}
 `);
+
+if (publicHealth) {
+  console.log('==> Checking the public HTTPS path through the named tunnel...');
+  ssh(`set -eu
+read -r proxy
+read -r url
+# systemd starts the wrapper before cloudflared registers its first connection.
+# The Worker sends Retry-After: 60 while the route is down.
+curl -fs --noproxy '*' --max-time 2 --retry 20 --retry-delay 1 --retry-all-errors --retry-max-time 30 \
+  -o /dev/null http://127.0.0.1:20241/ready || { echo 'Cloudflare connector did not register.' >&2; exit 1; }
+curl -fsS --proxy "$proxy" --max-time 8 --retry 2 --retry-max-time 75 "$url" |
+  grep -Fqx '{"ok":true}' || { echo 'Public health failed. Check eft-share and the Cloudflare route.' >&2; exit 1; }`,
+    `${proxy.replace(/^socks5:/, 'socks5h:')}\n${publicHealth}\n`);
+}
 
 console.log('==> [6/6] Deploy complete.');

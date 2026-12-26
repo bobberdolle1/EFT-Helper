@@ -1035,6 +1035,17 @@ dialog {
   overscroll-behavior: contain;
 }
 dialog.wide { max-width: min(760px, calc(100vw - 20px)); }
+.route-guide { display: grid; grid-template-columns: 220px minmax(0, 1fr); align-items: start; gap: 16px; }
+.route-guide > select { display: none; }
+.route-steps { gap: 4px; }
+.route-steps button { text-align: left; justify-content: flex-start; }
+.route-steps [aria-current="step"] { border-color: var(--brass); color: var(--brass); background: #1e1c15; }
+.route-steps .badge { margin-left: auto; }
+@media (max-width: 660px) {
+  .route-guide { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .route-guide > select { display: block; width: 100%; }
+  .route-steps { display: none; }
+}
 dialog.drawer {
   max-width: min(640px, calc(100vw - 16px));
   margin-top: 56px;

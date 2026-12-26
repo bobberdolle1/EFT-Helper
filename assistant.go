@@ -82,13 +82,61 @@ func guidePhrase(words []string) string {
 	return b.String()
 }
 
+func guideWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '-'
+	})
+}
+
+// For an unambiguous hand-in question use the deduplicated checklist, not a
+// model's arithmetic on separate "find" and "give" objectives.
+func (s *server) handInAnswer(query string) string {
+	words := guideWords(query)
+	if !(slices.Contains(words, "сколько") || slices.Contains(words, "что")) ||
+		!(slices.Contains(words, "сдать") || slices.Contains(words, "сдавать") || slices.Contains(words, "передать")) {
+		return ""
+	}
+	for _, word := range words {
+		switch word {
+		case "осталось", "ещё", "еще", "где", "награда", "награду", "опыта", "получу", "дадут":
+			return ""
+		}
+	}
+	phrase := guidePhrase(words)
+	var match *Guide
+	s.mu.RLock()
+	cards := s.cat.Guides
+	s.mu.RUnlock()
+	for i := range cards {
+		g := &cards[i]
+		if g.Kind != "quest" || !strings.Contains(phrase, guidePhrase(guideWords(g.Title))) {
+			continue
+		}
+		if match != nil {
+			return ""
+		}
+		match = g
+	}
+	if match == nil || len(match.Needs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "«%s» · всего по заданию:", match.Title)
+	for _, need := range match.Needs {
+		fmt.Fprintf(&b, "\n%s ×%d", need.Item, need.Count)
+		if need.FIR {
+			b.WriteString(" · найдено в рейде (FIR)")
+		}
+	}
+	return withSources(b.String(), []Hit{{URL: match.URL}})
+}
+
 func (s *server) evidence(query string) []Hit {
 	return s.findEvidence(query, s.Search)
 }
 
 func (s *server) findEvidence(query string, search func(string) []Hit) []Hit {
-	split := func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '-' }
-	words := strings.FieldsFunc(strings.ToLower(query), split)
+	words := guideWords(query)
 	if len(words) > 1 {
 		phrase := guidePhrase(words)
 		var best Hit
@@ -96,7 +144,7 @@ func (s *server) findEvidence(query string, search func(string) []Hit) []Hit {
 			if len(g.Title) <= len(best.Title) {
 				continue
 			}
-			name := guidePhrase(strings.FieldsFunc(strings.ToLower(g.Title), split))
+			name := guidePhrase(guideWords(g.Title))
 			if len(name) > 1 && strings.Contains(phrase, name) {
 				best = Hit{g.Title, g.Text, g.URL}
 			}
@@ -212,6 +260,9 @@ func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
 	p := player(v, id)
 	if p == nil {
 		return "", errAccess
+	}
+	if text := s.handInAnswer(query); text != "" {
+		return text, nil
 	}
 	a := &s.ai
 	if !a.available() || ctx.Err() != nil {

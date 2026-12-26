@@ -260,10 +260,13 @@ func normPerkSlug(s string) string {
 
 // Only import translations for modifiers the local planner understands.
 func parseSeasonModifiers(raw []apiSeasonPerk, en, ru map[string]string) []Modifier {
-	known := make(map[string]Modifier, len(season2Modifiers)*3)
-	for _, m := range season2Modifiers {
+	// Prefer the upstream ObjectID even when both display names have changed.
+	// The stable profile IDs also match the English slugs in this season.
+	known := make(map[string]*Modifier, len(season2Modifiers)*3)
+	for i := range season2Modifiers {
+		m := &season2Modifiers[i]
+		known[m.perkID] = m
 		known[m.ID] = m
-		known[normPerkSlug(m.NameEn)] = m
 		known[norm(m.Name)] = m
 	}
 	var mods []Modifier
@@ -274,16 +277,17 @@ func parseSeasonModifiers(raw []apiSeasonPerk, en, ru map[string]string) []Modif
 			nameEn = strings.TrimSpace(p.Name)
 		}
 		nameRu := strings.TrimSpace(ru[p.Name])
-		m, ok := known[p.ID]
-		if !ok {
-			m, ok = known[normPerkSlug(nameEn)]
+		base := known[p.ID]
+		if base == nil {
+			base = known[normPerkSlug(nameEn)]
 		}
-		if !ok {
-			m, ok = known[norm(nameRu)]
+		if base == nil {
+			base = known[norm(nameRu)]
 		}
-		if !ok || seen[m.ID] || p.Points == nil || *p.Points != m.Points {
+		if base == nil || seen[base.ID] || p.Points == nil || *p.Points != base.Points {
 			continue
 		}
+		m := *base
 		seen[m.ID] = true
 		if nameRu != "" {
 			m.Name = nameRu
@@ -622,7 +626,7 @@ func (c *catalogImport) items(pre *http.Response) error {
 		updated, parseErr := time.Parse(time.RFC3339, it.Updated)
 		if parseErr == nil && (c.s.Season.Start == 0 || updated.UnixMilli() >= c.s.Season.Start) {
 			for _, o := range it.BuyFromTrader {
-				if o.Price <= 0 || (o.Currency != "RUB" && o.Currency != "EUR" && o.Currency != "USD") {
+				if o.Price <= 0 || (o.RestockAmount != nil && *o.RestockAmount <= 0) || (o.Currency != "RUB" && o.Currency != "EUR" && o.Currency != "USD") {
 					continue
 				}
 				if c.s.Season.ID != "" && o.Trader == armPeacekeeper && o.Currency != "EUR" {
@@ -636,7 +640,7 @@ func (c *catalogImport) items(pre *http.Response) error {
 				if o.Currency == "RUB" {
 					unit = o.Price
 				}
-				if unit > 0 && o.MinTraderLevel >= 1 && o.MinTraderLevel <= 4 && (o.RestockAmount == nil || *o.RestockAmount > 0) {
+				if unit > 0 && o.MinTraderLevel >= 1 && o.MinTraderLevel <= 4 {
 					it.Offers = append(it.Offers, armOffer{
 						armQuote: armQuote{Vendor: c.traderName(o.Trader), Level: o.MinTraderLevel, Unit: unit, Price: o.Price, Currency: o.Currency, Limit: o.BuyLimit},
 						Trader:   o.Trader, Unlock: o.TaskUnlock,
@@ -961,18 +965,15 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 		seen[id] = true
 		taskTitles[id] = name
 
-		mapID, ambiguous := q.Map, false
+		mapID := q.Map
+		var questMaps []string
 		addMap := func(m string) {
-			if m == "" {
+			slug := resolveSnapshotMap(c.s, m)
+			if slug == "" || slices.Contains(questMaps, slug) {
 				return
 			}
-			if mapID != "" && mapID != m {
-				current := resolveSnapshotMap(c.s, mapID)
-				if current == "" || current != resolveSnapshotMap(c.s, m) {
-					ambiguous = true
-				}
-			}
 			mapID = m
+			questMaps = append(questMaps, slug)
 		}
 
 		trader := c.traderName(q.Trader)
@@ -1153,8 +1154,10 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 			text += "\n• " + line
 		}
 
-		if ambiguous {
+		if len(questMaps) > 1 {
 			mapID = ""
+		} else {
+			questMaps = nil
 		}
 
 		// Some quests require FIR copies to hand in and a separate,
@@ -1184,15 +1187,16 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 		slices.Sort(keys)
 		taskRowIdx[id] = len(c.s.rows)
 		c.s.rows = append(c.s.rows, catalogEntry{
-			Hit:      Hit{Title: name, Text: text, URL: link},
-			Names:    catalogNames(name, english),
-			Details:  catalogKey(text),
-			QuestID:  id,
-			MapID:    mapID,
-			Trader:   trader,
-			MinLevel: q.MinPlayerLevel,
-			Needs:    needs,
-			Keys:     keys,
+			Hit:       Hit{Title: name, Text: text, URL: link},
+			Names:     catalogNames(name, english),
+			Details:   catalogKey(text),
+			QuestID:   id,
+			MapID:     mapID,
+			QuestMaps: questMaps,
+			Trader:    trader,
+			MinLevel:  q.MinPlayerLevel,
+			Needs:     needs,
+			Keys:      keys,
 		})
 		return nil
 	}

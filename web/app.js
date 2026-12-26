@@ -182,8 +182,9 @@ async function actBatch(actions, opts = {}) {
   const stamped = actions.map(a => ({raid: raid.number, revision: source?.revision ?? state.revision, ...a}));
   try {
     const result = stamped.length === 1 ? await api('action', stamped[0]) : await api('actions', {actions: stamped});
-    if (source && source === draft && !opts.keepModal) modal.close();
+    if (source && source === draft && !opts.keepModal && !source.refresh) modal.close();
     if (result) apply(result);
+    if (result && source && source === draft) source.refresh?.();
     if (opts.toast) notify(opts.toast);
     return result;
   } catch (err) {
@@ -618,10 +619,9 @@ function render(route) {
   }
   if (page === 'reference') renderGuides();
   if (page === 'assistant') {
-    $('ask').hidden = !state.ai;
     $('ai-status').textContent = state.ai
-      ? 'Вопрос отправится в Codex или настроенный резервный сервис. Не отправляйте пароли и коды. Условия рейда сверяйте в игре.'
-      : 'Радиомост ИИ сейчас отключён. Поиск по предметам, бартерам, крафтам и квестам работает локально в справочнике.';
+      ? 'Количество для сдачи берём из карточки задания. Остальные вопросы получит Codex или резервный сервис. Не отправляйте пароли и коды.'
+      : 'ИИ отключён. Можно уточнить сдачу по названию задания, например: «Сколько аптечек сдать по Дефициту?»';
   }
 }
 for (const b of document.querySelectorAll('[data-page]')) b.onclick = () => navigate(b.dataset.page);
@@ -1034,6 +1034,7 @@ async function openModifiersBuilder() {
   const gaugePoints = el('span', 'mod-points');
   const gaugeHint = small('');
   const grid = el('div', 'mod-grid');
+  const save = button('Сохранить в профиль', 'check', () => act('set_modifiers', {items: [...selected]}, {toast: 'Модификаторы сохранены'}), 'primary');
   const searchInp = input('', 48, 'Фильтр модификаторов…');
   searchInp.required = false;
 
@@ -1056,8 +1057,12 @@ async function openModifiersBuilder() {
   function paint() {
     const pts = calcPoints();
     gaugePoints.textContent = `БАЛАНС: ${pts >= 0 ? '+' : ''}${pts} ОЧК.`;
-    gaugePoints.classList.toggle('negative', pts < 0);
-    gaugeHint.textContent = pts < 0
+    const invalid = list.filter(m => selected.has(m.id) && hasConflict(m));
+    save.disabled = invalid.length > 0;
+    gaugePoints.classList.toggle('negative', pts < 0 || save.disabled);
+    gaugeHint.textContent = save.disabled
+      ? `Конфликт: ${invalid.map(m => m.name).join(', ')}. Уберите несовместимые перки.`
+      : pts < 0
       ? 'Отрицательный баланс — добавьте негативные модификаторы до ≥ 0.'
       : `Выбрано: ${selected.size}. Сверьте очки и условия в клиенте.`;
 
@@ -1072,7 +1077,7 @@ async function openModifiersBuilder() {
 
     grid.replaceChildren(...filtered.map(m => {
       const isPicked = selected.has(m.id);
-      const conflicted = !isPicked && hasConflict(m);
+      const conflicted = hasConflict(m);
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'mod-card' + (isPicked ? ' selected' : '') + (conflicted ? ' conflict' : '');
@@ -1106,7 +1111,7 @@ async function openModifiersBuilder() {
     row(searchInp, catSel),
     grid,
     row(
-      button('Сохранить в профиль', 'check', () => act('set_modifiers', {items: [...selected]}, {toast: 'Модификаторы сохранены'}), 'primary'),
+      save,
       button('Сбросить всё', 'cross', () => { selected.clear(); paint(); })
     ),
     {__modalOpts: {wide: true}}
@@ -1116,8 +1121,8 @@ async function openModifiersBuilder() {
 function renderModifierTags(p) {
   const f = p.modifierFlags || {};
   const tags = [];
-  if (f.firPouch) tags.push(['FIR POUCH', 'good']);
-  if (f.brokenPouch) tags.push(['NO POUCH', 'bad']);
+  if (f.firPouch) tags.push(['ЭПСИЛОН X · FIR', 'good']);
+  if (f.brokenPouch) tags.push(['ПОДСУМОК ОГРАНИЧЕН', 'bad']);
   if (f.noFlea) tags.push(['NO FLEA', 'bad']);
   if (f.pkInsurance) tags.push(['PK INS', 'untar']);
   if (f.lockpicker) tags.push(['LOCKPICK', 'good']);
@@ -1240,8 +1245,7 @@ function renderRaid() {
     const hasFirPouch = !!me.modifierFlags?.firPouch;
     supply.append(el('div', 'batch-bar',
       button(`Вышел: зачесть (${myFoundCount})`, 'check', () => act('settle_all', {value: 'survived'}, {toast: 'Все находки зачтены'}), 'checked'),
-      button(hasFirPouch ? 'Погиб (FIR-подсумок)' : 'Погиб: сбросить', 'skull',
-        () => act('settle_all', {value: 'dead', on: hasFirPouch}, {toast: hasFirPouch ? 'Не-FIR сброшены, FIR в подсумке сохранены' : 'Находки сброшены'}), 'danger')
+      deathButton(hasFirPouch)
     ));
   }
 
@@ -1277,7 +1281,8 @@ function renderRaid() {
     ));
   }
   if (state.season) {
-    const details = el('details', 'season', el('summary', '', 'Сводка сезона'), text(state.season));
+    const details = el('details', 'season', el('summary', '', 'Сводка сезона'),
+      button('Рация и правила ООН', 'radio', () => guidePopup(guides.get('untar-radio')), 'link'), text(state.season));
     details.open = seasonOpen;
     details.ontoggle = () => { seasonOpen = details.open; };
     plan.append(details);
@@ -1316,7 +1321,7 @@ function openBatchExitsModal() {
     const initialOn = !!(me.exits?.includes(ex.name));
     const cb = Object.assign(el('input'), {type: 'checkbox', checked: initialOn});
     checks.set(ex.name, {cb, initialOn});
-    const kindTag = ex.kind === 'un' ? ' [ООН]' : ex.kind === 'car' ? ' [АВТО]' : ex.kind === 'solo' ? ' [СОЛО]' : '';
+    const kindTag = ex.requiresUN ? ' [АВТО · ООН]' : ex.kind === 'un' ? ' [ООН]' : ex.kind === 'car' ? ' [АВТО]' : ex.kind === 'solo' ? ' [СОЛО]' : '';
     list.append(el('label', 'checkbox', cb, `${ex.name}${kindTag}`));
   }
   const f = form('Сохранить мои отметки', () => {
@@ -1391,6 +1396,7 @@ function exitInfo(ex) {
     }
   }
   show(value, text(`${exitKinds[ex.kind]} · ${ex.reason}`),
+    ex.requiresUN && text('Всем выжившим нужен нейтралитет ООН. Повторно проверьте условие перед эвакуацией.', 'callout ochre'),
     confirmed.length && small('Сверили: ' + confirmed.map(p => p.name).join(', ')),
     ex.note && small(ex.note), !ex.hasPos && small('Точка на карте не подтверждена.'),
     controls, manage);
@@ -1419,12 +1425,12 @@ function fieldReport() {
   const exits = raid.exits || [];
   const count = exits.filter(e => e.verdict === 'yes').length;
   return el('div', 'field-report stack',
-    el('div', 'kicker', 'КОНЕЧНАЯ · СВЕРКА ОТРЯДА'),
+    el('div', 'kicker', 'КОНЕЦ ПУТИ · 4–8 ИГРОКОВ · 40 МИН'),
     el('h2', '', count ? `Общих выходов: ${count}` : 'Сверьте выходы в игре'),
     text('Проверенной схемы и привязки GPS пока нет. Дважды нажмите O. Запишите выходы один раз на отряд, потом каждый отметит свои.'),
     row(canManage() && button('Записать выходы', 'plus', recordExits, 'primary'),
       exits.length > 0 && button('Отметить мои', 'list', openBatchExitsModal)),
-    external('https://www.tarkovhideout.com/season/preview/end-of-the-line', 'Снимки и 3D-макет локации')
+    button('На поводу · как начать цепочку', 'quest', openGuidingHand, 'link')
   );
 }
 
@@ -1557,6 +1563,60 @@ function needRow(n, p) {
   return el('article', 'need-row', top, sub);
 }
 
+function deathButton(hasFirPouch) {
+  return button(hasFirPouch ? 'Погиб: сверить FIR' : 'Погиб: сбросить', 'skull',
+    () => act('settle_all', {value: 'dead', on: hasFirPouch}, {
+      toast: hasFirPouch ? 'Зачтите только FIR-предметы, которые остались в подсумке' : 'Находки сброшены',
+    }), 'danger');
+}
+
+function guideMapNames(g) {
+  return g.maps?.map(id => maps.get(id)?.name).filter(Boolean).join(', ') || maps.get(g.map)?.name;
+}
+
+function guideOnMap(g, id) {
+  return g.map === id || g.maps?.includes(id);
+}
+
+function openGuidingHand() {
+  const steps = catalog.guides.filter(g => g.id.startsWith('eotl-'));
+  const quests = steps.filter(g => g.kind === 'quest');
+  const done = g => me.done?.includes(g.id);
+  const taken = g => me.tasks?.includes(g.id);
+  const first = quests.find(taken) || (quests.some(done) && quests.find(g => !done(g))) || steps[0];
+  const heading = el('div', 'kicker');
+  const list = el('div', 'stack route-steps');
+  const pick = options({}, 'Этап цепочки');
+  const card = el('article', 'stack');
+  let current = first;
+  function paint() {
+    heading.textContent = `НА ПОВОДУ · СДАНО ${quests.filter(done).length} / ${quests.length}`;
+    list.replaceChildren();
+    pick.replaceChildren();
+    for (const [i, g] of steps.entries()) {
+      const title = i ? `${i}. ${g.title.split(' · ')[0]}` : 'Как начать';
+      const status = done(g) ? 'Сдано' : taken(g) ? 'В работе' : '';
+      const b = button(title, done(g) ? 'check' : null, () => { current = g; paint(); });
+      if (taken(g)) b.append(badge(status, 'brass'));
+      b.setAttribute('aria-current', g === current ? 'step' : 'false');
+      list.append(b);
+      pick.add(new Option(status ? `${title} · ${status}` : title, g.id, false, g === current));
+    }
+    const names = guideMapNames(current);
+    card.replaceChildren(el('h2', '', current === steps[0] ? 'Допуск к цепочке' : current.title));
+    if (current.kind === 'quest' && names) card.append(small(names));
+    card.append(text(current.text, 'prose'));
+    if (current.needs?.length) {
+      card.append(text(current.needs.map(n => `${n.count} × ${n.item}`).join('\n'), 'callout ochre prose'));
+    }
+    card.append(current.kind === 'quest' ? guideActions(current) : external(current.url, 'Где домофон'));
+  }
+  pick.onchange = () => { current = guides.get(pick.value); paint(); };
+  paint();
+  show('КОНЕЦ ПУТИ', heading, el('div', 'route-guide', list, pick, card), {__modalOpts: {wide: true}});
+  draft.refresh = paint;
+}
+
 // ================= PERSONAL TAB ("ЗАДАЧИ") =================
 function renderPersonal() {
   const active = me.tasks || [], done = me.done || [];
@@ -1581,7 +1641,9 @@ function renderPersonal() {
 
   const quests = el('section', 'panel',
     heading('В РАБОТЕ', 'quest', badge(active.length, 'brass')),
-    button('+ Выбрать задания из справочника', 'plus', openQuests, 'link')
+    row(button('Выбрать задания', 'plus', openQuests, 'link'),
+      button('Конец пути', 'routes', openGuidingHand, 'ochre-btn'),
+      button('Рация UNTAR', 'radio', () => guidePopup(guides.get('untar-radio')), 'untar-btn'))
   );
   for (const id of active) if (guides.has(id)) quests.append(personalQuestRow(guides.get(id), false));
 
@@ -1597,8 +1659,7 @@ function renderPersonal() {
     const hasFirPouch = !!me.modifierFlags?.firPouch;
     loot.append(el('div', 'batch-bar',
       button(`Вышел: зачесть всё (${myFoundCount})`, 'check', () => act('settle_all', {value: 'survived'}, {toast: 'Все находки зачтены'}), 'checked'),
-      button(hasFirPouch ? 'Погиб (сохранить FIR-подсумок)' : 'Погиб: сбросить все находки', 'skull',
-        () => act('settle_all', {value: 'dead', on: hasFirPouch}), 'danger')
+      deathButton(hasFirPouch)
     ));
   }
   for (const n of me.needs || []) loot.append(needRow(n, me));
@@ -1616,7 +1677,7 @@ function personalQuestRow(g, isDone) {
   const quickBtn = isDone
     ? button('Вернуть', 'back', () => act('done', {value: g.id, on: false}))
     : button('Сдал', 'check', () => act('done', {value: g.id, on: true}, {toast: `Сдано: ${g.title}`}), 'checked');
-  const mapName = maps.get(g.map)?.name;
+  const mapName = guideMapNames(g);
   const subParts = [g.trader, mapName, g.minLevel ? `ур. ${g.minLevel}` : ''].filter(Boolean).join(' · ');
   const infoBtn = button(g.title, 'quest', () => guidePopup(g), 'link');
   return el('article', 'entry',
@@ -1628,6 +1689,7 @@ function personalQuestRow(g, isDone) {
 // ================= QUESTS, BUNDLES & REFERENCE =================
 function guideActions(g) {
   const actions = row(external(g.url));
+  if (g.id === 'eotl-route') actions.append(button('Все задания «На поводу»', 'routes', openGuidingHand, 'ochre-btn'));
   if (g.kind === 'build') actions.append(button('Сборки в Арсенале', 'weapon', () => {
     modal.close();
     navigate('arsenal', '#arsenal?view=guns');
@@ -1664,7 +1726,7 @@ function guidePopup(g) {
 const opened = new Set();
 function guideRow(g) {
   const status = me.tasks?.includes(g.id) ? 'В работе' : me.done?.includes(g.id) ? 'Выполнено' : '';
-  const meta = [guideKinds[g.kind], g.trader, maps.get(g.map)?.name, g.minLevel ? `ур. ${g.minLevel}` : ''].filter(Boolean).join(' · ');
+  const meta = [guideKinds[g.kind], g.trader, guideMapNames(g), g.minLevel ? `ур. ${g.minLevel}` : ''].filter(Boolean).join(' · ');
   const summary = el('summary', '',
     el('strong', '', g.title),
     status && badge(status, 'good'),
@@ -1715,7 +1777,7 @@ function renderGuides() {
   const rows = [];
   for (const g of guides.values()) {
     if (kindFilter.value && g.kind !== kindFilter.value) continue;
-    if (whereFilter.value && g.map !== whereFilter.value) continue;
+    if (whereFilter.value && !guideOnMap(g, whereFilter.value)) continue;
     if (traderFilter.value && g.trader !== traderFilter.value) continue;
     rows.push(g);
   }
@@ -1810,7 +1872,7 @@ function openSearch() {
 function openQuests() {
   clearSearch();
   kindFilter.value = 'quest';
-  whereFilter.value = catalog.guides.some(g => g.kind === 'quest' && g.map === raid.map) ? raid.map : '';
+  whereFilter.value = catalog.guides.some(g => g.kind === 'quest' && guideOnMap(g, raid.map)) ? raid.map : '';
   traderFilter.value = '';
   navigate('reference');
 }
@@ -1844,7 +1906,7 @@ $('ask').onsubmit = async e => {
   const submit = e.target.querySelector('button[type="submit"]'), question = e.target.querySelector('textarea').value.trim();
   if (!question) return;
   submit.disabled = true;
-  $('answer').textContent = 'Передаём запрос по радиоканалу…';
+  $('answer').textContent = 'Проверяем справочник…';
   try {
     const {answer} = await api('ask', {query: question});
     $('answer').replaceChildren(el('strong', '', question), text(answer, 'prose'));

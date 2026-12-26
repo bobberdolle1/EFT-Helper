@@ -43,6 +43,7 @@ type ModifierFlags struct {
 }
 
 type Modifier struct {
+	perkID    string   // tarkov.dev ObjectID; ID is the stable key in saved profiles.
 	ID        string   `json:"id"`
 	Name      string   `json:"name"`
 	NameEn    string   `json:"nameEn,omitempty"`
@@ -63,16 +64,17 @@ type Need struct {
 }
 
 type Exit struct {
-	Name    string  `json:"name"`
-	Kind    string  `json:"kind"` // normal, un, solo, car
-	Closed  bool    `json:"closed"`
-	Verdict string  `json:"verdict"` // yes, check, no
-	Reason  string  `json:"reason"`
-	X       float64 `json:"x,omitempty"`
-	Y       float64 `json:"y,omitempty"`
-	HasPos  bool    `json:"hasPos,omitempty"`
-	Side    string  `json:"side,omitempty"`
-	Note    string  `json:"note,omitempty"`
+	Name       string  `json:"name"`
+	Kind       string  `json:"kind"`                 // normal, un, solo, car
+	RequiresUN bool    `json:"requiresUN,omitempty"` // a car can also require UN neutrality
+	Closed     bool    `json:"closed"`
+	Verdict    string  `json:"verdict"` // yes, check, no
+	Reason     string  `json:"reason"`
+	X          float64 `json:"x,omitempty"`
+	Y          float64 `json:"y,omitempty"`
+	HasPos     bool    `json:"hasPos,omitempty"`
+	Side       string  `json:"side,omitempty"`
+	Note       string  `json:"note,omitempty"`
 }
 
 type ExitOverride struct {
@@ -158,6 +160,7 @@ type Guide struct {
 	ID            string      `json:"id"`
 	Kind          string      `json:"kind"` // quest, build, ammo, tip, hideout, map
 	Map           string      `json:"map"`
+	Maps          []string    `json:"maps,omitempty"` // objectives spanning multiple raids
 	Title         string      `json:"title"`
 	Text          string      `json:"text"`
 	URL           string      `json:"url"`
@@ -168,6 +171,10 @@ type Guide struct {
 	Keys          []string    `json:"keys,omitempty"`
 	Prerequisites []string    `json:"prerequisites,omitempty"`
 	Unlocks       []string    `json:"unlocks,omitempty"`
+}
+
+func (g *Guide) onMap(id string) bool {
+	return g.Map == id || slices.Contains(g.Maps, id)
 }
 
 type MapBounds struct {
@@ -315,79 +322,81 @@ type Hub interface {
 	Updates() <-chan struct{}         // closed on next state change, re-read each time
 }
 
-// Season 2 UNTAR Control personal modifiers catalog — full 56-modifier set
-// verified from tarkovhideout.com/season-2. Positive perks cost negative points,
-// negative drawbacks grant positive points; balance must stay >= 0.
+// UNTAR Control: pvp-season/season perks.personal and season_{ru,en}.
+// A conflict in either direction excludes the pair (Exhaustion lists Marathon
+// Runner, but not vice versa). The offline planner and web UI use the same pairs.
 var season2Modifiers = []Modifier{
-	// 31 Positive Modifiers (negative point cost)
-	{ID: "lockpicker", Name: "Взломщик", NameEn: "Lockpicker", Points: -1, Category: "loot", Summary: "Открытие навесных замков мультитулом Leatherman", Flag: "lockpicker"},
-	{ID: "introvert", Name: "Интроверт", NameEn: "Introvert", Points: -1, Category: "squad", Summary: "+30% опыта умений в одиночном рейде", Conflicts: []string{"extrovert", "average", "incompetent"}, Flag: "introvert"},
-	{ID: "tap-rack-roll", Name: "Tap, Rack, Roll", NameEn: "Tap, Rack, Roll", Points: -1, Category: "combat", Summary: "Умение «Устранение неисправностей» ур. 40, без осмотра клина", Conflicts: []string{"average"}},
-	{ID: "juice-time", Name: "Время сока", NameEn: "Juice Time", Points: -1, Category: "survival", Summary: "Сок даёт эффект обезболивающего на 240 с"},
-	{ID: "diet", Name: "Диета", NameEn: "Diet", Points: -1, Category: "survival", Summary: "−50% расхода еды и воды при использовании"},
-	{ID: "lucky", Name: "Везунчик", NameEn: "Lucky", Points: -1, Category: "loot", Summary: "Повышенный шанс редкого лута", Conflicts: []string{"unlucky"}},
+	// Бонусы тратят очки.
+	{ID: "lockpicker", perkID: "6ad9c731ed908ed04708dddd", Name: "Взломщик", NameEn: "Lockpicker", Points: -1, Category: "loot", Summary: "Вскрытие навесных замков на дверях и контейнерах мультитулом", Flag: "lockpicker"},
+	{ID: "introvert", perkID: "6accc062173abe0c9d02ee0a", Name: "Интроверт", NameEn: "Introvert", Points: -1, Category: "squad", Summary: "+30% к опыту умений в одиночном рейде", Conflicts: []string{"extrovert", "incompetent", "average", "prodigy"}, Flag: "introvert"},
+	{ID: "tap-rack-roll", perkID: "6ac02be7be64ac9f53035556", Name: "Неполадки не проблема", NameEn: "Tap, Rack, Roll", Points: -1, Category: "combat", Summary: "«Устранение неполадок» ур. 40 со старта; неполадки устраняются без осмотра", Conflicts: []string{"average", "zero-to-hero"}},
+	{ID: "juice-time", perkID: "69c406731d8aec4a2b0551bd", Name: "Juice Time", NameEn: "Juice Time", Points: -1, Category: "survival", Summary: "Армейский ананасовый сок даёт эффект обезболивающего на 240 с"},
+	{ID: "diet", perkID: "69c40f9f9b5263783d0fe51d", Name: "Диета", NameEn: "Diet", Points: -1, Category: "survival", Summary: "При употреблении еды и напитков расходуется на 50% меньше ресурса"},
+	{ID: "lucky", perkID: "6a5789f713792e2c7c0d2a5b", Name: "Везучий", NameEn: "Lucky", Points: -1, Category: "loot", Summary: "Смелым сопутствует удача. Точный эффект не указан", Conflicts: []string{"unlucky"}},
 
-	{ID: "enhanced-secure-container", Name: "Улучшенный подсумок (Epsilon X)", NameEn: "Enhanced Secure Container", Points: -2, Category: "stash", Summary: "Содержимое подсумка сохраняет статус FIR даже при гибели", Conflicts: []string{"broken-secure-container", "zero-to-hero"}, Flag: "firPouch"},
-	{ID: "fast-crafting", Name: "Быстрый крафт", NameEn: "Fast Crafting", Points: -2, Category: "economy", Summary: "Крафтинг ур. 40 и +100% к опыту крафта", Conflicts: []string{"average"}},
-	{ID: "refs-builders", Name: "Строители Рефа", NameEn: "Ref's Builders", Points: -2, Category: "economy", Summary: "Постройка модулей убежища за GP и Lega", Conflicts: []string{"advanced-hideout"}},
-	{ID: "kleptomaniac", Name: "Клептоман", NameEn: "Kleptomaniac", Points: -2, Category: "loot", Summary: "Поиск ур. 40 и +100% к опыту поиска", Conflicts: []string{"average", "three-fingered", "shaky-aim"}},
-	{ID: "friends-extract", Name: "Дружеский выход", NameEn: "Friend's Extract", Points: -2, Category: "squad", Summary: "+1 дополнительный выход Диких для твоего ЧВК"},
-	{ID: "heavyweight", Name: "Тяжеловес", NameEn: "Heavyweight", Points: -2, Category: "combat", Summary: "−5% к скорости, +30 кг переносимого веса", Conflicts: []string{"sprinter"}},
-	{ID: "sailors-nostalgia", Name: "Морская ностальгия", NameEn: "Sailor's Nostalgia", Points: -2, Category: "survival", Summary: "Консервированная рыба даёт +1 HP/с на 600 с"},
-	{ID: "street-tax", Name: "Уличный налог", NameEn: "Street Tax", Points: -2, Category: "economy", Summary: "Еженедельная дань от Диких"},
-	{ID: "the-tarkov-shooter", Name: "Тарковский стрелок", NameEn: "The Tarkov Shooter", Points: -2, Category: "combat", Summary: "Болтовые винтовки ур. 51", Conflicts: []string{"average", "shaky-aim"}},
-	{ID: "hypodipsia", Name: "Гиподипсия", NameEn: "Hypodipsia", Points: -2, Category: "survival", Summary: "−50% к потере гидратации", Conflicts: []string{"polydipsia"}},
-	{ID: "polyphagia", Name: "Полифагия", NameEn: "Polyphagia", Points: -2, Category: "survival", Summary: "−45% к потере энергии", Conflicts: []string{"youth", "chronic-fatigue-syndrome"}},
-	{ID: "sturdy-bones", Name: "Крепкие кости", NameEn: "Sturdy Bones", Points: -2, Category: "survival", Summary: "−50% шанс перелома и −30% урона от падения", Conflicts: []string{"osteoporosis"}},
+	{ID: "enhanced-secure-container", perkID: "6b08665f822b55e1e9020c39", Name: "Усиленный подсумок", NameEn: "Enhanced Secure Container", Points: -2, Category: "stash", Summary: "На старте — «Эпсилон X». Предметы в нём сохраняют статус FIR даже при гибели", Conflicts: []string{"zero-to-hero", "kappa-protocol"}, Flag: "firPouch"},
+	{ID: "fast-crafting", perkID: "6acf71e39f88b4fdb903ca3c", Name: "Быстрый крафт", NameEn: "Fast Crafting", Points: -2, Category: "economy", Summary: "«Ручное производство» ур. 40 со старта, +100% к скорости прокачки умения", Conflicts: []string{"average", "refs-builders", "advanced-hideout", "zero-to-hero"}},
+	{ID: "refs-builders", perkID: "6aec8eebe82ca93a7b0443da", Name: "Строители Рефа", NameEn: "Ref's Builders", Points: -2, Category: "economy", Summary: "Все модули убежища, кроме схрона, строятся только за GP и медали Lega", Conflicts: []string{"advanced-hideout", "fast-crafting"}},
+	{ID: "kleptomaniac", perkID: "6acf72a083a32465a9090a83", Name: "Клептоман", NameEn: "Kleptomaniac", Points: -2, Category: "loot", Summary: "«Обыск» ур. 40 со старта, +100% к скорости прокачки умения", Conflicts: []string{"average", "zero-to-hero"}},
+	{ID: "friends-extract", perkID: "6ac2ca8562fbcb5a1f060a7c", Name: "Выход друга", NameEn: "Friend's Extract", Points: -2, Category: "squad", Summary: "В рейде за ЧВК доступен ещё один выход Диких, если такие выходы есть на локации"},
+	{ID: "heavyweight", perkID: "6abe333493a068fa5608a316", Name: "Тяжеловес", NameEn: "Heavyweight", Points: -2, Category: "combat", Summary: "−5% к скорости бега; +30 кг к переносимому весу, +5 кг до перегруза", Conflicts: []string{"sprinter", "third-leg"}},
+	{ID: "sailors-nostalgia", perkID: "69c40ae21d8aec4a2b0551c2", Name: "Ностальгия моряка", NameEn: "Sailor's Nostalgia", Points: -2, Category: "survival", Summary: "Рыбные консервы дают эффект «Регенерация здоровья» (+1) на 600 с"},
+	{ID: "street-tax", perkID: "69c40cb782362c4aff041510", Name: "Свой бизнес", NameEn: "Street Tax", Points: -2, Category: "economy", Summary: "Раз в неделю Дикие платят за покровительство", Conflicts: []string{"no-love-from-fence", "zero-to-hero"}},
+	{ID: "the-tarkov-shooter", perkID: "69c40e131f8903ce7a06984c", Name: "Тарковский стрелок", NameEn: "The Tarkov Shooter", Points: -2, Category: "combat", Summary: "«Болтовые винтовки» ур. 51 со старта", Conflicts: []string{"average", "zero-to-hero"}},
+	{ID: "hypodipsia", perkID: "69c411d8883efd5e3b09ccab", Name: "Гиподипсия", NameEn: "Hypodipsia", Points: -2, Category: "survival", Summary: "Гидратация расходуется на 50% медленнее", Conflicts: []string{"polydipsia"}},
+	{ID: "polyphagia", perkID: "69c412519b5263783d0fe520", Name: "Полифагия", NameEn: "Polyphagia", Points: -2, Category: "survival", Summary: "Энергия расходуется на 45% медленнее", Conflicts: []string{"chronic-fatigue-syndrome", "youth"}},
+	{ID: "sturdy-bones", perkID: "69c41632d7a7b2ca660e0c59", Name: "Крепкие кости", NameEn: "Sturdy Bones", Points: -2, Category: "survival", Summary: "−50% к шансу перелома конечностей и −30% к урону от падения", Conflicts: []string{"osteoporosis"}},
+	{ID: "cold-blooded", perkID: "6acf6f9283a32465a9090a7d", Name: "Хладнокровный", NameEn: "Cold-Blooded", Points: -2, Category: "combat", Summary: "В рейде температура тела ниже, персонаж хуже виден в тепловизорах"},
 
-	{ID: "peacekeepers-insurance", Name: "Страховка Миротворца", NameEn: "Peacekeeper's Insurance", Points: -4, Category: "economy", Summary: "Доступна страховка в евро вопреки глобальному отключению", Flag: "pkInsurance"},
-	{ID: "safecracker", Name: "Медвежатник", NameEn: "Safecracker", Points: -4, Category: "loot", Summary: "50% шанс не потратить прочность ключа или карты", Flag: "safecracker"},
-	{ID: "cold-blooded", Name: "Хладнокровный", NameEn: "Cold-Blooded", Points: -4, Category: "combat", Summary: "Слабее виден в тепловизорах"},
-	{ID: "advanced-hideout", Name: "Развитое убежище", NameEn: "Advanced Hideout", Points: -4, Category: "economy", Summary: "Стартовые Биткоин-ферма, Спортзал, Ящик Диких+", Conflicts: []string{"refs-builders"}},
-	{ID: "bushborne", Name: "Леший", NameEn: "Bushborne", Points: -4, Category: "combat", Summary: "−75% шума в кустах и без замедления"},
-	{ID: "sprinter", Name: "Спринтер", NameEn: "Sprinter", Points: -4, Category: "combat", Summary: "+15% к скорости бега", Conflicts: []string{"third-leg", "marathon-runner", "heavyweight"}},
-	{ID: "prodigy", Name: "Вундеркинд", NameEn: "Prodigy", Points: -4, Category: "skills", Summary: "+20% к прокачке всех умений", Conflicts: []string{"average", "incompetent"}},
+	{ID: "peacekeepers-insurance", perkID: "6ae1c2eb0fc988b86c0100b0", Name: "Страховка Миротворца", NameEn: "Peacekeeper's Insurance", Points: -3, Category: "economy", Summary: "Миротворец страхует снаряжение за евро", Flag: "pkInsurance"},
+	{ID: "prodigy", perkID: "6a578102e7737aa469066518", Name: "Вундеркинд", NameEn: "Prodigy", Points: -3, Category: "skills", Summary: "+20% к опыту умений", Conflicts: []string{"average", "incompetent", "extrovert", "introvert"}},
 
-	{ID: "marathon-runner", Name: "Марафонец", NameEn: "Marathon Runner", Points: -5, Category: "combat", Summary: "−25% расхода выносливости", Conflicts: []string{"sprinter"}},
+	{ID: "safecracker", perkID: "69c405332f253132020be099", Name: "Медвежатник", NameEn: "Safecracker", Points: -4, Category: "loot", Summary: "40% шанс сохранить прочность механического ключа или ключ-карты при использовании", Flag: "safecracker"},
+	{ID: "advanced-hideout", perkID: "6aec8d6ec7db33989c01d221", Name: "Продвинутое убежище", NameEn: "Advanced Hideout", Points: -4, Category: "economy", Summary: "На старте уже построены модули ур. 1: биткоин-ферма, спортзал, кейс Дикого и другие", Conflicts: []string{"fast-crafting", "refs-builders"}},
+	{ID: "bushborne", perkID: "69c405a9d7a7b2ca660e0c56", Name: "Кусторождённый", NameEn: "Bushborne", Points: -4, Category: "combat", Summary: "Ветки, трава и кусты создают на 75% меньше шума и не замедляют движение"},
+	{ID: "sprinter", perkID: "69c41111cd28c936320a7520", Name: "Спринтер", NameEn: "Sprinter", Points: -4, Category: "combat", Summary: "+15% к скорости бега", Conflicts: []string{"marathon-runner", "third-leg", "heavyweight"}},
 
-	{ID: "youth", Name: "Молодость", NameEn: "Youth", Points: -6, Category: "survival", Summary: "−20% расхода энергии и +25 к выносливости", Conflicts: []string{"polyphagia", "chronic-fatigue-syndrome", "exhaustion"}},
-	{ID: "hercules", Name: "Геракл", NameEn: "Hercules", Points: -6, Category: "skills", Summary: "Стартовые Сила и Выносливость ур. 20", Conflicts: []string{"average"}},
-	{ID: "thrombophilia", Name: "Тромбофилия", NameEn: "Thrombophilia", Points: -6, Category: "survival", Summary: "−100% шанс кровотечения", Conflicts: []string{"hemophilia", "coagulopathy"}},
+	{ID: "marathon-runner", perkID: "69c3e8d8af28f094100fe130", Name: "Марафонец", NameEn: "Marathon Runner", Points: -5, Category: "combat", Summary: "Выносливость рук и ног расходуется на 25% медленнее", Conflicts: []string{"sprinter", "exhaustion"}},
 
-	{ID: "average", Name: "Середнячок", NameEn: "Average", Points: -8, Category: "skills", Summary: "Все умения зафиксированы на ур. 30", Conflicts: []string{"prodigy", "hercules", "the-tarkov-shooter", "incompetent", "tap-rack-roll", "fast-crafting", "kleptomaniac", "introvert", "extrovert"}},
-	{ID: "kappa-protocol", Name: "Протокол Каппа", NameEn: "Kappa Protocol", Points: -8, Category: "stash", Summary: "Старт сразу с защищённым контейнером Каппа", Conflicts: []string{"zero-to-hero"}},
+	{ID: "youth", perkID: "69c40c0f5e9ce5a8970f6be9", Name: "Молодость", NameEn: "Youth", Points: -6, Category: "survival", Summary: "Энергия расходуется на 20% медленнее, +25 к выносливости рук и ног", Conflicts: []string{"exhaustion", "chronic-fatigue-syndrome", "polyphagia"}},
+	{ID: "hercules", perkID: "69c410831f8903ce7a06984f", Name: "Геркулес", NameEn: "Hercules", Points: -6, Category: "skills", Summary: "«Сила» и «Выносливость» ур. 20 со старта", Conflicts: []string{"average", "zero-to-hero"}},
+	{ID: "thrombophilia", perkID: "69c4116a383fc5c9ad03f3d1", Name: "Тромбофилия", NameEn: "Thrombophilia", Points: -6, Category: "survival", Summary: "Шанс кровотечения снижен на 100%", Conflicts: []string{"hemophilia", "coagulopathy", "dr-jekyll"}},
 
-	// 25 Negative Modifiers (positive point grant)
-	{ID: "well-that-hurt", Name: "Больно же!", NameEn: "Well, That Hurt", Points: 1, Category: "survival", Summary: "+33% расхода аптечек"},
-	{ID: "polydipsia", Name: "Полидипсия", NameEn: "Polydipsia", Points: 1, Category: "survival", Summary: "+25% к потере гидратации", Conflicts: []string{"hypodipsia"}},
-	{ID: "chronic-fatigue-syndrome", Name: "Хроническая усталость", NameEn: "Chronic Fatigue Syndrome", Points: 1, Category: "survival", Summary: "+20% к потере энергии", Conflicts: []string{"polyphagia", "youth"}},
-	{ID: "third-leg", Name: "Третья нога", NameEn: "Third Leg", Points: 1, Category: "combat", Summary: "−2% к скорости, −5% к ценам Терапевта", Conflicts: []string{"sprinter", "personality-vacuum"}},
-	{ID: "unlucky", Name: "Невезучий", NameEn: "Unlucky", Points: 1, Category: "loot", Summary: "Пониженное качество лута в контейнерах", Conflicts: []string{"lucky"}},
+	{ID: "average", perkID: "69ce64064e0a1c7ca20781d3", Name: "Середнячок", NameEn: "Average", Points: -8, Category: "skills", Summary: "Все умения ур. 30 без возможности дальнейшей прокачки", Conflicts: []string{"the-tarkov-shooter", "hercules", "incompetent", "prodigy", "kleptomaniac", "fast-crafting", "tap-rack-roll", "introvert", "extrovert", "zero-to-hero"}},
+	{ID: "kappa-protocol", perkID: "69ce64fe6e199f4bbe0ab1a1", Name: "Kappa Protocol", NameEn: "Kappa Protocol", Points: -8, Category: "stash", Summary: "На старте — защищённый контейнер «Каппа»", Conflicts: []string{"zero-to-hero", "enhanced-secure-container"}},
 
-	{ID: "schizo", Name: "Шизофрения", NameEn: "Schizo", Points: 2, Category: "combat", Summary: "Фантомные звуки в рейде"},
-	{ID: "no-repairs", Name: "Без ремонта", NameEn: "No Repairs", Points: 2, Category: "economy", Summary: "Нельзя чинить броню и оружие у торговцев", Flag: "noRepairs"},
-	{ID: "loose-tongue", Name: "Длинный язык", NameEn: "Loose Tongue", Points: 2, Category: "combat", Summary: "Случайные реплики персонажа в рейде"},
-	{ID: "three-fingered", Name: "Трёхпалый", NameEn: "Three-Fingered", Points: 2, Category: "combat", Summary: "15% шанс уронить магазин при перезарядке", Conflicts: []string{"kleptomaniac"}},
-	{ID: "no-love-from-fence", Name: "Немилость Скупщика", NameEn: "No Love From Fence", Points: 2, Category: "traders", Summary: "−7.0 к репутации Скупщика (дорогие платники и агр)", Flag: "fenceDisapproves"},
-	{ID: "zero-to-hero", Name: "С нуля в герои", NameEn: "Zero to Hero", Points: 2, Category: "stash", Summary: "Пустой стартовый схрон", Conflicts: []string{"kappa-protocol", "enhanced-secure-container"}},
-	{ID: "hemophilia", Name: "Гемофилия", NameEn: "Hemophilia", Points: 2, Category: "survival", Summary: "+70% шанс кровотечения", Conflicts: []string{"thrombophilia"}},
-	{ID: "osteoporosis", Name: "Остеопороз", NameEn: "Osteoporosis", Points: 2, Category: "survival", Summary: "+50% шанс перелома и урона от падения", Conflicts: []string{"sturdy-bones"}},
-	{ID: "dr-jekyll", Name: "Доктор Джекил", NameEn: "Dr. Jekyll", Points: 2, Category: "survival", Summary: "Свежая рана держится весь рейд"},
-	{ID: "allergic", Name: "Аллергик", NameEn: "Allergic", Points: 2, Category: "survival", Summary: "Аллергия на 4 случайных медикамента/продукта"},
+	// Ограничения дают очки.
+	{ID: "well-that-hurt", perkID: "69c3d036042c81ad9209eeae", Name: "Ай, болит!", NameEn: "Well That Hurt!", Points: 1, Category: "survival", Summary: "Ресурс всех аптечек расходуется на 33% быстрее"},
+	{ID: "polydipsia", perkID: "69c3d2acfe3c5632e4045fe8", Name: "Полидипсия", NameEn: "Polydipsia", Points: 1, Category: "survival", Summary: "Гидратация расходуется на 25% быстрее", Conflicts: []string{"hypodipsia"}},
+	{ID: "chronic-fatigue-syndrome", perkID: "69c3d35feaf97663fb0bb367", Name: "Синдром хронической усталости", NameEn: "Chronic Fatigue Syndrome", Points: 1, Category: "survival", Summary: "Энергия расходуется на 20% быстрее", Conflicts: []string{"polyphagia", "youth"}},
+	{ID: "third-leg", perkID: "69ce62886e199f4bbe0ab19b", Name: "Третья нога", NameEn: "Third Leg", Points: 1, Category: "combat", Summary: "−2% к скорости бега; скидка 5% на покупки у Терапевта", Conflicts: []string{"sprinter", "personality-vacuum", "heavyweight"}},
+	{ID: "unlucky", perkID: "6a578ac032cea863f505beed", Name: "Невезучий", NameEn: "Unlucky", Points: 1, Category: "loot", Summary: "Невезение может привести к неприятным последствиям. Точный эффект не указан", Conflicts: []string{"lucky"}},
+	{ID: "extrovert", perkID: "6accbd15b225cf16f80033c1", Name: "Экстраверт", NameEn: "Extrovert", Points: 1, Category: "squad", Summary: "−30% к скорости прокачки умений в одиночном рейде", Conflicts: []string{"introvert", "incompetent", "average", "prodigy"}, Flag: "extrovert"},
 
-	{ID: "extrovert", Name: "Экстраверт", NameEn: "Extrovert", Points: 3, Category: "squad", Summary: "−30% опыта умений в соло (бонус в группе)", Conflicts: []string{"introvert", "average"}, Flag: "extrovert"},
-	{ID: "shaky-aim", Name: "Дрожащие руки", NameEn: "Shaky Aim", Points: 3, Category: "combat", Summary: ">3 с прицеливания вызывают тремор, боль и туннельное зрение", Conflicts: []string{"kleptomaniac", "the-tarkov-shooter"}},
-	{ID: "no-scav-runs", Name: "Без рейдов за Дикого", NameEn: "No Scav Runs", Points: 3, Category: "survival", Summary: "Игра только за ЧВК, рейды Диким закрыты", Flag: "noScav"},
-	{ID: "coagulopathy", Name: "Коагулопатия", NameEn: "Coagulopathy", Points: 3, Category: "survival", Summary: "Все кровотечения становятся тяжёлыми", Conflicts: []string{"thrombophilia"}},
+	{ID: "schizo", perkID: "6ace3ece69ee666558048e51", Name: "Шиза", NameEn: "Schizo", Points: 2, Category: "combat", Summary: "Персонаж слышит фантомные звуки"},
+	{ID: "no-repairs", perkID: "6ae1c34d13281a98c807284a", Name: "Запрет ремонта", NameEn: "No Repairs", Points: 2, Category: "economy", Summary: "Ремонт оружия и брони у торговцев недоступен", Flag: "noRepairs"},
+	{ID: "loose-tongue", perkID: "6ace43460ccbdf9a30010857", Name: "Язык без костей", NameEn: "Loose Tongue", Points: 2, Category: "combat", Summary: "Иногда после действия персонаж произносит реплику"},
+	{ID: "three-fingered", perkID: "6abff35e2fbf92ee0b0e5da0", Name: "Трёхпалый", NameEn: "Three-Fingered", Points: 2, Category: "combat", Summary: "Шанс уронить магазин после перезарядки — 15%"},
+	{ID: "no-love-from-fence", perkID: "6aec881f81ace8c719023dd6", Name: "Скупщик не одобряет", NameEn: "No Love from Fence", Points: 2, Category: "traders", Summary: "Стартовая репутация у Скупщика: −7,0", Conflicts: []string{"no-scav-runs", "street-tax"}, Flag: "fenceDisapproves"},
+	{ID: "zero-to-hero", perkID: "6b086468822b55e1e9020c30", Name: "Zero to hero", NameEn: "Zero to Hero", Points: 2, Category: "stash", Summary: "Пустой персонаж без стартовых бонусов", Conflicts: []string{"kappa-protocol", "street-tax", "enhanced-secure-container", "the-tarkov-shooter", "hercules", "average", "tap-rack-roll", "fast-crafting", "kleptomaniac"}},
+	{ID: "hemophilia", perkID: "69c3cd003ffdba4e68086bd7", Name: "Гемофилия", NameEn: "Hemophilia", Points: 2, Category: "survival", Summary: "Шанс кровотечения выше на 70%", Conflicts: []string{"thrombophilia", "coagulopathy"}},
+	{ID: "osteoporosis", perkID: "69c3cddcfb79911cf20022d6", Name: "Остеопороз", NameEn: "Osteoporosis", Points: 2, Category: "survival", Summary: "+50% к шансу перелома конечностей и к урону от падения", Conflicts: []string{"sturdy-bones"}},
+	{ID: "dr-jekyll", perkID: "69c3d4e949d7d7c52002642a", Name: "Доктор Джекил", NameEn: "Dr. Jekyll", Points: 2, Category: "survival", Summary: "Эффект «Свежие раны» сохраняется до конца рейда", Conflicts: []string{"thrombophilia"}},
+	{ID: "allergic", perkID: "69c3d6a9af28f094100fe128", Name: "Аллергик", NameEn: "Allergic", Points: 2, Category: "survival", Summary: "Аллергия на 4 случайных предмета из провизии или медикаментов"},
 
-	{ID: "deadline", Name: "Дедлайн", NameEn: "Deadline", Points: 4, Category: "survival", Summary: "Лимит 30 дней на достижение финала вайпа"},
-	{ID: "exhaustion", Name: "Истощение", NameEn: "Exhaustion", Points: 5, Category: "combat", Summary: "−20 к выносливости рук и ног", Conflicts: []string{"youth"}},
+	{ID: "shaky-aim", perkID: "6ac032680362b792d409e34d", Name: "Причина тряски", NameEn: "Shaky Aim", Points: 3, Category: "combat", Summary: "Прицеливание дольше 3 с вызывает тремор рук, боль и туннельное зрение"},
+	{ID: "no-scav-runs", perkID: "6acf704f83a32465a9090a80", Name: "Никаких Диких", NameEn: "No Scav Runs", Points: 3, Category: "survival", Summary: "Игра за Дикого недоступна", Conflicts: []string{"no-love-from-fence"}, Flag: "noScav"},
+	{ID: "coagulopathy", perkID: "6abe354ab9c8e746a10e3816", Name: "Коагулопатия", NameEn: "Coagulopathy", Points: 3, Category: "survival", Summary: "Любое кровотечение сразу становится тяжёлым", Conflicts: []string{"hemophilia", "thrombophilia"}},
+	{ID: "deadline", perkID: "6b0703efba7b3c1bd50f023f", Name: "Зубовный скрежет", NameEn: "Deadline", Points: 3, Category: "survival", Summary: "Достигни любой концовки за 30 дней, иначе прогресс сезонного персонажа сбросится"},
 
-	{ID: "personality-vacuum", Name: "Вакуум харизмы", NameEn: "Personality Vacuum", Points: 6, Category: "economy", Summary: "+50% к ценам торговцев, нет опыта Харизмы", Conflicts: []string{"third-leg"}},
-	{ID: "broken-secure-container", Name: "Сломанный подсумок", NameEn: "Broken Secure Container", Points: 6, Category: "stash", Summary: "В подсумок кладутся только деньги, ключи, жетоны, стимуляторы и спецслоты", Conflicts: []string{"enhanced-secure-container"}, Flag: "brokenPouch"},
+	{ID: "exhaustion", perkID: "69c3ce913ffdba4e68086bdb", Name: "Истощение", NameEn: "Exhaustion", Points: 4, Category: "combat", Summary: "−20 к выносливости рук и ног", Conflicts: []string{"marathon-runner", "youth"}},
 
-	{ID: "incompetent", Name: "Неспособный", NameEn: "Incompetent", Points: 8, Category: "skills", Summary: "−100% опыта умений", Conflicts: []string{"average", "prodigy", "introvert"}},
-	{ID: "no-flea-market", Name: "Без барахолки", NameEn: "No Flea Market", Points: 8, Category: "economy", Summary: "Личный запрет рынка даже после открытия Peace Market", Flag: "noFlea"},
+	{ID: "personality-vacuum", perkID: "69c3d43030f896ebef0ed357", Name: "Карлик Нос", NameEn: "Personality Vacuum", Points: 5, Category: "economy", Summary: "Харизма не растёт. Товары и услуги у всех торговцев дороже на 50%, бартеры — на 1 предмет", Conflicts: []string{"third-leg"}},
+
+	{ID: "broken-secure-container", perkID: "69c3da13eaf97663fb0bb36d", Name: "Сломанный защищённый контейнер", NameEn: "Broken Secure Container", Points: 6, Category: "stash", Summary: "В подсумок можно положить только деньги, ключи, жетоны, стимуляторы, спецоборудование, некоторые контейнеры и документы боевого пропуска", Flag: "brokenPouch"},
+
+	{ID: "incompetent", perkID: "69c3d21749d7d7c520026425", Name: "Необучаемый", NameEn: "Incompetent", Points: 8, Category: "skills", Summary: "Обычная прокачка умений недоступна; уровни дают только другие модификаторы", Conflicts: []string{"average", "prodigy", "introvert", "extrovert"}},
+	{ID: "no-flea-market", perkID: "69c3da8fc0e4deb02605f3c9", Name: "Неработающая барахолка", NameEn: "No Flea Market", Points: 8, Category: "economy", Summary: "Нельзя торговать с другими игроками на барахолке", Flag: "noFlea"},
 }
 
 type ModifiersProvider interface {
@@ -404,31 +413,23 @@ func modifierByID(id string) *Modifier {
 }
 
 func computeModifierFlags(ids []string) (cleanIDs []string, flags ModifierFlags, conflictErr string) {
-	seen := make(map[string]bool, len(ids))
+	seen := make(map[string]*Modifier, len(ids))
 	for _, raw := range ids {
 		id := strings.TrimSpace(strings.ToLower(raw))
-		if id == "" || seen[id] {
+		if id == "" || seen[id] != nil {
 			continue
 		}
 		m := modifierByID(id)
 		if m == nil {
 			return nil, ModifierFlags{}, "Неизвестный модификатор: " + raw
 		}
-		seen[id] = true
-		cleanIDs = append(cleanIDs, m.ID)
-	}
-	for _, id := range cleanIDs {
-		m := modifierByID(id)
 		for _, c := range m.Conflicts {
-			if seen[c] {
-				other := modifierByID(c)
-				name := c
-				if other != nil {
-					name = other.Name
-				}
-				return nil, ModifierFlags{}, "Конфликт модификаторов: " + m.Name + " и " + name
+			if other := seen[c]; other != nil {
+				return nil, ModifierFlags{}, "Конфликт модификаторов: " + other.Name + " и " + m.Name
 			}
 		}
+		seen[id] = m
+		cleanIDs = append(cleanIDs, m.ID)
 		flags.Points += m.Points
 		switch m.Flag {
 		case "noFlea":
@@ -457,6 +458,15 @@ func computeModifierFlags(ids []string) (cleanIDs []string, flags ModifierFlags,
 	}
 	slices.Sort(cleanIDs)
 	return cleanIDs, flags, ""
+}
+
+// A saved build may now conflict. Keep it editable, but do not grant stale effects.
+func syncModifierFlags(p *Player) {
+	ids, flags, problem := computeModifierFlags(p.Modifiers)
+	if problem == "" {
+		p.Modifiers = ids
+	}
+	p.ModifierFlags = flags
 }
 
 // syncPlayerKeys keeps Player.KeyList and legacy Player.Keys string in lockstep.

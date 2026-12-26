@@ -139,6 +139,7 @@ type catalogHeader struct {
 	TasksETag               string                         `json:",omitempty"`
 	TasksMod                string                         `json:",omitempty"`
 	HasArmory, MarketClosed bool                           `json:",omitempty"`
+	UnreliableTraders       bool                           `json:",omitempty"`
 }
 
 type catalogSnapshot struct {
@@ -148,8 +149,44 @@ type catalogSnapshot struct {
 	gear  *armShelf
 }
 
+// A rollover can re-stamp thousands of last season's fire-sale offers as new.
+// Check the population, not individual bargains. Run on old disk caches too.
+func (s *catalogSnapshot) screenTraders() {
+	if s.Season.ID == "" || s.UnreliableTraders {
+		return
+	}
+	var sample, low int
+	for i := range s.rows {
+		r := &s.rows[i]
+		if r.Equipment == nil || r.BasePrice < 1000 {
+			continue
+		}
+		for _, o := range r.Equipment.Offers {
+			if o.Currency == "RUB" && o.Price > 0 {
+				sample++
+				if o.Price < r.BasePrice/10 {
+					low++
+				}
+				break
+			}
+		}
+	}
+	if sample < 50 || low*2 <= sample {
+		return
+	}
+	s.UnreliableTraders = true
+	for i := range s.rows {
+		r := &s.rows[i]
+		r.Prices, r.Updated = "", 0
+		if r.Equipment != nil {
+			r.Equipment.Offers = nil
+		}
+	}
+}
+
 // Catalog() also asks for empty bundles. Don't scan all items and quests for each card.
 func (s *catalogSnapshot) indexTasks() {
+	s.screenTraders()
 	s.gear = newArmShelf(s)
 	s.tasks = make(map[string]*catalogEntry, 512)
 	for n := range s.rows {
@@ -169,6 +206,7 @@ type catalogEntry struct {
 	ItemID        string      `json:",omitempty"`
 	QuestID       string      `json:",omitempty"`
 	MapID         string      `json:",omitempty"`
+	QuestMaps     []string    `json:",omitempty"`
 	Names         string      // searchable RU/EN names, abbreviations and synonyms
 	Details       string      `json:",omitempty"` // normalized objectives or ingredients
 	Prices        string      `json:",omitempty"`
@@ -308,7 +346,11 @@ func (i *index) refreshLocked(ctx context.Context, force bool) error {
 		liveMods = nil
 	}
 	// Both feeds change during a patch. A mode change bypasses this interval.
-	if !force && old.usable(now) && old.HasArmory && old.Season == season && now.Sub(old.Fetched) < 3*time.Hour {
+	interval := 3 * time.Hour
+	if old != nil && old.UnreliableTraders {
+		interval = 30 * time.Minute
+	}
+	if !force && old.usable(now) && old.HasArmory && old.Season == season && now.Sub(old.Fetched) < interval {
 		if len(liveMods) > 0 && !slices.EqualFunc(old.Modifiers, liveMods, sameModifierText) {
 			updated := *old
 			updated.Modifiers = liveMods
@@ -378,6 +420,9 @@ func (i *index) Notice() string {
 	label := "Обычный PvP (regular), не UNTAR"
 	if s.Season.ID != "" {
 		label = s.Season.label()
+	}
+	if s.UnreliableTraders {
+		label += " · аномальные цены торговцев скрыты"
 	}
 	return fmt.Sprintf("%s · справочник tarkov.dev от %s. Условия рейда сверяйте в игре.", label, s.Fetched.UTC().Format("02.01.2006 15:04 UTC"))
 }

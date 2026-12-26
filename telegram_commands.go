@@ -9,7 +9,9 @@ import (
 	"time"
 )
 
-const tgHelp = `Штаб UNTAR v2.1 · /raid — карточка и кнопки
+const tgHelp = `Штаб UNTAR · /raid — карточка и кнопки
+
+Сезон: /untar — игровая рация и правила ООН. /eotl — как начать «На поводу» и отмечать задания «Конца пути» (в личке).
 
 Сбор: /join иду, /skip пропускаю, /ready готов, /wait не готов. /map Таможня, /launch старт. /plan — общий план. /pin 25 50 Сбор — точка в процентах карты, /unpin код — убрать.
 
@@ -130,7 +132,7 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 	}
 	if !private {
 		switch cmd {
-		case "start", "web", "invite", "radio", "unbind", "wipe", "ask", "me", "name", "quest", "need", "found", "settle", "after", "keys", "goal", "mods", "squad", "arsenal":
+		case "start", "web", "invite", "radio", "unbind", "wipe", "ask", "me", "name", "quest", "eotl", "need", "found", "settle", "after", "keys", "goal", "mods", "squad", "arsenal":
 			b.send(ctx, chat, tgText("Эта команда доступна только в личке с ботом. Не публикуй коды в группе."))
 			return
 		case "raid":
@@ -232,6 +234,11 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		p = tgPlan(s)
 	case "quest":
 		p = tgQuests(s, b.h.Catalog(), 0, arg)
+	case "eotl":
+		p = tgGuidingHand(s, b.h.Catalog())
+	case "untar":
+		g := b.h.Catalog().guide("untar-radio")
+		p = tgText(g.Title + "\n\n" + g.Text + "\n\n" + g.URL)
 	case "loot", "exit", "map", "need", "after", "next", "goal", "keys", "name":
 		if arg == "" || cmd == "loot" || cmd == "after" || (cmd == "next" && arg != "yes") {
 			if cmd == "goal" || cmd == "name" {
@@ -464,7 +471,9 @@ func (b *tgBot) doRefreshCatalog(ctx context.Context) (season string, rows int, 
 	} else {
 		err = srv.idx.Refresh(ctx)
 	}
-	srv.loadTasks()
+	if updateErr := srv.reloadTasks(); err == nil {
+		err = updateErr
+	}
 	if snap := srv.idx.current.Load(); snap != nil {
 		rows = len(snap.rows)
 	}

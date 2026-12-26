@@ -167,10 +167,10 @@ func TestEndOfTheLineLocationAndAllMapMetadata(t *testing.T) {
 	if eotl == nil {
 		t.Fatal("missing 12th map end-of-the-line")
 	}
-	if eotl.Name != "Конечная" || eotl.Bounds != nil || len(eotl.Exits) != 0 {
+	if eotl.Name != "Конец пути" || eotl.Bounds != nil || len(eotl.Exits) != 0 {
 		t.Fatalf("unverified map calibration or extracts: %+v", eotl)
 	}
-	for _, alias := range []string{"eotl", "end_of_the_line", "конечная", "metro", "depot", "end-of-the-line"} {
+	for _, alias := range []string{"eotl", "end_of_the_line", "конечная", "metro", "depot", "end-of-the-line", "End_of_line", "Конец пути"} {
 		if got := resolveMapAlias(cat, alias); got != "end-of-the-line" {
 			t.Errorf("resolveMapAlias(%q) = %q, want end-of-the-line", alias, got)
 		}
@@ -650,7 +650,7 @@ func TestLiveSyncCorruptToleranceQuestsCultistModifiersAndForceRefresh(t *testin
 			pouchMod = &mods[i]
 		}
 	}
-	if pouchMod == nil || pouchMod.Name != "Улучшенный подсумок (Live)" || pouchMod.Flag != "firPouch" || !slices.Contains(pouchMod.Conflicts, "broken-secure-container") {
+	if pouchMod == nil || pouchMod.Name != "Улучшенный подсумок (Live)" || pouchMod.Flag != "firPouch" || !slices.Contains(pouchMod.Conflicts, "kappa-protocol") || slices.Contains(pouchMod.Conflicts, "broken-secure-container") {
 		t.Fatalf("live perk parsing/mapping failed: %+v", pouchMod)
 	}
 

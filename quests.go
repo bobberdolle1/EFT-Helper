@@ -16,6 +16,7 @@ var locationIDs = map[string]string{
 	"5714dc692459777137212e12": "streets-of-tarkov", "5b0fc42d86f7744a585f9105": "labs",
 	"6a294a5b5eb5f9a1700417b7": "labs", "65cc8f81a9aac3e77d0cfd3e": "terminal",
 	"653e6760052c01c1c805532f": "ground-zero", "65b8d6f5cdde2479cb2a3125": "ground-zero",
+	"6abfb97d7cf98258c40ebf11": "end-of-the-line",
 }
 
 // curatedQuestAliases maps normalized RU/EN task names from tarkov.dev onto the curated
@@ -77,9 +78,15 @@ var curatedQuestAliases = map[string]string{
 	"оружейникмр133":          "gunsmith",
 	"gunsmithpart1":           "gunsmith",
 	"gunsmithmp133":           "gunsmith",
+	"failedretreat":           "eotl-failed-retreat",
+	"trails":                  "eotl-trails",
+	"inbeastsskin":            "eotl-in-beasts-skin",
+	"themark":                 "eotl-the-mark",
+	"blindones":               "eotl-blind-ones",
+	"masterofthedark":         "eotl-master-of-the-dark",
 }
 
-var questPunct = strings.NewReplacer("«", "", "»", "", "\"", "", "'", "", "·", "", ":", "", ",", "")
+var questPunct = strings.NewReplacer("«", "", "»", "", "\"", "", "'", "", "’", "", "·", "", ":", "", ",", "")
 
 func stripQuestPunct(s string) string {
 	return questPunct.Replace(norm(s))
@@ -125,7 +132,7 @@ func enrichLocationsFromSnapshot(base []Location, snapshot *catalogSnapshot) []L
 		if len(live) == 0 {
 			continue
 		}
-		exits := slices.Clone(out[i].Exits)
+		exits := seasonalExits(out[i], snapshot, live)
 		for _, lex := range live {
 			idx := slices.IndexFunc(exits, func(e Exit) bool { return norm(e.Name) == norm(lex.Name) })
 			if idx >= 0 {
@@ -145,6 +152,24 @@ func enrichLocationsFromSnapshot(base []Location, snapshot *catalogSnapshot) []L
 		out[i].Exits = exits
 	}
 	return out
+}
+
+// A live refresh may change the requirements of exits already copied into
+// a raid. Apply it like a radio update, without creating an undo for a player.
+func (s *server) reloadTasks() error {
+	s.loadTasks()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.state
+	next.Players = slices.Clone(next.Players)
+	for i := range next.Players {
+		next.Players[i].Exits = slices.Clone(next.Players[i].Exits)
+	}
+	next.syncMapExits(s.cat.location(next.Raid.Map))
+	if slices.Equal(next.Raid.Exits, s.state.Raid.Exits) {
+		return nil
+	}
+	return s.saveRaidLocked(next, "")
 }
 
 func (s *server) loadTasks() {
@@ -187,12 +212,25 @@ func (s *server) loadTasks() {
 							consumedDeliveryPlant = true
 						}
 					}
-					if mapSlug == "" {
-						mapSlug = curated.Map
+					maps := entry.QuestMaps
+					if mapSlug == "" && len(maps) == 0 {
+						mapSlug, maps = curated.Map, curated.Maps
 					}
 					trader := entry.Trader
 					if trader == "" {
 						trader = curated.Trader
+					}
+					level := entry.MinLevel
+					if level == 0 {
+						level = curated.MinLevel
+					}
+					prerequisites := entry.Prerequisites
+					if len(prerequisites) == 0 {
+						prerequisites = curated.Prerequisites
+					}
+					unlocks := entry.Unlocks
+					if len(unlocks) == 0 {
+						unlocks = curated.Unlocks
 					}
 					needs := slices.Clone(entry.Needs)
 					if len(needs) == 0 {
@@ -211,16 +249,17 @@ func (s *server) loadTasks() {
 						ID:            curated.ID,
 						Kind:          "quest",
 						Map:           mapSlug,
+						Maps:          maps,
 						Title:         entry.Title,
 						Text:          mergedText,
 						URL:           url,
 						Tags:          strings.TrimSpace(liveTags + " " + curated.Tags),
 						Trader:        trader,
-						MinLevel:      entry.MinLevel,
+						MinLevel:      level,
 						Needs:         needs,
 						Keys:          keys,
-						Prerequisites: slices.Clone(entry.Prerequisites),
-						Unlocks:       slices.Clone(entry.Unlocks),
+						Prerequisites: slices.Clone(prerequisites),
+						Unlocks:       slices.Clone(unlocks),
 					}
 					continue
 				}
@@ -230,6 +269,7 @@ func (s *server) loadTasks() {
 				ID:            "eft:" + entry.QuestID,
 				Kind:          "quest",
 				Map:           mapSlug,
+				Maps:          entry.QuestMaps,
 				Title:         entry.Title,
 				Text:          liveText,
 				URL:           entry.URL,

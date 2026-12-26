@@ -120,7 +120,7 @@ func (s *State) syncMapExits(loc *Location) {
 		p.Exits = slices.DeleteFunc(p.Exits, func(name string) bool {
 			j := slices.IndexFunc(s.Raid.Exits, func(old Exit) bool { return old.Name == name })
 			return j < 0 || !slices.ContainsFunc(exits, func(e Exit) bool {
-				return e.Name == name && e.Kind == s.Raid.Exits[j].Kind && !e.Closed
+				return e.Name == name && e.Kind == s.Raid.Exits[j].Kind && e.RequiresUN == s.Raid.Exits[j].RequiresUN && !e.Closed
 			})
 		})
 	}
@@ -632,6 +632,10 @@ func addOrMergeNeed(p *Player, incoming Need) {
 	p.Needs = append(p.Needs, incoming)
 }
 
+func (e Exit) needsUN() bool {
+	return e.Kind == "un" || e.RequiresUN
+}
+
 func verdict(e Exit, group, active bool, live []Player) (string, string) {
 	if e.Closed {
 		return "no", "Закрыт отрядом"
@@ -647,7 +651,7 @@ func verdict(e Exit, group, active bool, live []Player) (string, string) {
 	}
 	var check []string
 	for _, p := range live {
-		if e.Kind == "un" && p.Hostile {
+		if e.needsUN() && p.Hostile {
 			return "no", "ООН враждебна: " + p.Name
 		}
 		if !slices.Contains(p.Exits, e.Name) {
@@ -705,12 +709,19 @@ func (s *State) brief(c Catalog) {
 			} else {
 				back := good[1]
 				for _, e := range good[1:] {
+					if good[0].needsUN() && e.needsUN() {
+						continue
+					}
 					if e.Kind == "normal" || e.Kind != good[0].Kind {
 						back = e
 						break
 					}
 				}
-				add("План Б: " + back.Name)
+				if good[0].needsUN() && back.needsUN() {
+					add("Запасной: " + back.Name + ". Оба выхода зависят от ООН. Нужен ещё один.")
+				} else {
+					add("План Б: " + back.Name)
+				}
 			}
 		}
 	} else {
@@ -720,7 +731,7 @@ func (s *State) brief(c Catalog) {
 			for _, p := range live {
 				before := t
 				for _, id := range p.Tasks {
-					if g := c.guide(id); g != nil && g.Map == loc.ID {
+					if g := c.guide(id); g != nil && g.onMap(loc.ID) {
 						t++
 					}
 				}
@@ -745,7 +756,7 @@ func (s *State) brief(c Catalog) {
 			objectives = append(objectives, p.Goal)
 		}
 		for _, id := range p.Tasks {
-			if g := c.guide(id); g != nil && (g.Map == r.Map || g.Map == "") {
+			if g := c.guide(id); g != nil && (g.onMap(r.Map) || g.Map == "" && len(g.Maps) == 0) {
 				objectives = append(objectives, g.Title)
 			}
 		}

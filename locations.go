@@ -1,6 +1,9 @@
 package main
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // These are guide candidates for PMCs, not a prediction for the current raid.
 // A name like «пост ООН» alone doesn't establish an UNTAR or solo restriction.
@@ -158,8 +161,51 @@ func locations() []Location {
 			Exit{Name: "Катер «Зубр» (сюжет)", Kind: "normal"},
 		),
 		// No published floor plan or verified transform for this location yet.
-		{ID: "end-of-the-line", Name: "Конечная", Exits: []Exit{}},
+		{ID: "end-of-the-line", Name: "Конец пути", Exits: []Exit{}},
 	}
+}
+
+// Only rename a known extract when the active map feed confirms its replacement.
+// The old marker remains the same physical exit, not a second way out.
+func seasonalExits(loc Location, snapshot *catalogSnapshot, live []catalogMapExtract) []Exit {
+	exits := slices.Clone(loc.Exits)
+	if !strings.Contains(strings.ToLower(snapshot.Season.label()), "untar") {
+		return exits
+	}
+	var old, name string
+	switch loc.ID {
+	case "customs":
+		old, name = "Перекрёсток", "Блокпост ООН"
+	case "interchange":
+		old, name = "КПП МЧС", "Блокпост ООН"
+	case "shoreline":
+		old, name = "Дорога на Таможню", "Блокпост ООН"
+	case "lighthouse":
+		old, name = "Северный блокпост", "Северный блокпост ООН"
+	case "streets-of-tarkov":
+		old, name = "КПП у выставочного центра", "КПП ООН у выставочного центра"
+	default:
+		return exits
+	}
+	if !slices.ContainsFunc(live, func(e catalogMapExtract) bool { return e.Name == name }) {
+		return exits
+	}
+	for i := range exits {
+		e := &exits[i]
+		if e.Name == old {
+			e.Name, e.Note = name, "Прежнее название: "+old
+		}
+		// Confirmed for these two checkpoints and their respective V-Ex.
+		// Other maps also have UN names, which alone do not prove a restriction.
+		if loc.ID == "customs" || loc.ID == "interchange" {
+			if e.Name == name {
+				e.Kind = "un"
+			} else if e.Kind == "car" {
+				e.RequiresUN = true
+			}
+		}
+	}
+	return exits
 }
 
 // normalizeCatalogMap maps tarkov.dev normalizedName, nameId, scenePath, or RU/EN names
@@ -204,7 +250,7 @@ func normalizeCatalogMap(candidates ...string) string {
 			return "labs"
 		case "terminal", "терминал":
 			return "terminal"
-		case "endoftheline", "eotl", "endline", "metro", "depot", "конечная":
+		case "endoftheline", "endofline", "eotl", "endline", "metro", "depot", "конечная", "конецпути":
 			return "end-of-the-line"
 		}
 		switch {

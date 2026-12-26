@@ -298,7 +298,7 @@ func TestBatchKeysModifiersSettleAllAndQuestBundle(t *testing.T) {
 	}
 
 	// UNTAR modifiers: conflict rejected, valid combo computes flags & points.
-	if _, err := s.Do(a, Action{Kind: "set_modifiers", Raid: 1, Items: []string{"enhanced-secure-container", "broken-secure-container"}}); err == nil {
+	if _, err := s.Do(a, Action{Kind: "set_modifiers", Raid: 1, Items: []string{"enhanced-secure-container", "kappa-protocol"}}); err == nil {
 		t.Fatal("accepted conflicting modifiers")
 	}
 	v = move(t, s, a, Action{Kind: "set_modifiers", Items: []string{"enhanced-secure-container", "no-flea-market", "lockpicker"}})

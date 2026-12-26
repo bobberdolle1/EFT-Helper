@@ -22,6 +22,7 @@ type armShelf struct {
 	fetched                      time.Time
 	updated                      int64
 	closed, seasonal, newWeapons bool
+	lastScan                     int64
 	mu                           sync.Mutex
 	memo                         []*armLibrary
 }
@@ -57,6 +58,9 @@ func newArmShelf(s *catalogSnapshot) *armShelf {
 			a.items[it.ID] = it
 			a.list = append(a.list, it)
 			a.updated = max(a.updated, it.UpdatedAt)
+			if it.Flea > 0 {
+				a.lastScan = max(a.lastScan, it.Scan)
+			}
 			if it.Properties.PropertiesType == "ItemPropertiesWeapon" && strings.Contains(it.Slug, "famas") {
 				a.newWeapons = true
 			}
@@ -163,14 +167,30 @@ func (s *server) arsenal(id string, f armFilter) (armResult, error) {
 	if snap.usable(now) {
 		shelf = snap.gear
 	}
-	if f.Mode == "regular" && shelf != nil && shelf.seasonal {
+	requested := f.Mode
+	if shelf != nil && shelf.seasonal && (f.Mode == "regular" || snap.UnreliableTraders) {
 		shelf = s.idx.regular.Load()
 		done = "" // seasonal quest completions do not unlock permanent offers
+		if requested != "regular" {
+			f.Mode = "untar" // apply preview restrictions even when the caller selected Auto
+		}
 	}
 	if shelf == nil || len(shelf.items) == 0 {
 		return armResult{}, errors.New("Арсенал загружает данные tarkov.dev. Повтори после обновления справочника")
 	}
-	return shelf.plan(f, flags.NoFlea, modifiers, done, now), nil
+	var problem string
+	if len(modifiers) > 0 && f.Mode != "regular" {
+		modifiers, flags, problem = computeModifierFlags(modifiers)
+	}
+	r := shelf.plan(f, flags.NoFlea, modifiers, done, now)
+	r.Filter.Mode = requested
+	if requested != "regular" && snap.UnreliableTraders {
+		r.Notice = "Цены UNTAR массово занижены. " + r.Notice
+	}
+	if problem != "" {
+		r.Notice = problem + ". Перки не учтены. " + r.Notice
+	}
+	return r, nil
 }
 
 func (a *armShelf) plan(f armFilter, noFlea bool, mods []string, done string, now time.Time) armResult {
@@ -189,15 +209,18 @@ func (a *armShelf) plan(f armFilter, noFlea bool, mods []string, done string, no
 	}
 	if a.closed {
 		notices = append(notices, "Торги закрыты.")
+	} else if a.seasonal && !armFresh(a.lastScan, now) {
+		r.NoFlea = true
+		notices = append(notices, "Свежих цен Мирохолки нет. Доступ — после общего сбора топлива.")
 	}
 	key := armKey{done: done}
 	if f.Mode == "untar" || f.Mode == "" && a.seasonal {
 		if !a.seasonal {
 			key.done = ""
 			r.NoFlea = true
-			notices = append(notices, "Нет выгрузки UNTAR. Ориентир — торговцы обычного PvP без долларовых предложений и барахолки.")
-		} else if f.Flea && !noFlea && !a.closed {
-			notices = append(notices, "Peace Market — после задания Миротворца. В игре оплата в евро, здесь оценка в ₽.")
+			notices = append(notices, "Оценка для UNTAR по обычному PvP, без доллара и барахолки. Сверь наличие в игре.")
+		} else if f.Flea && !noFlea && !r.NoFlea {
+			notices = append(notices, "Мирохолка открывается после общего сбора топлива. В игре оплата в евро, здесь оценка в ₽.")
 		}
 		if noFlea || slices.Contains(mods, "no-flea-market") {
 			r.NoFlea = true

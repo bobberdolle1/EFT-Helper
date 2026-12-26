@@ -44,10 +44,45 @@ docker_args=(
     -e HTTPS_PROXY -e NO_PROXY
 )
 
+# /ready only proves that the connector has an edge connection. The Worker
+# can still get a 503 from the VPC binding while the local origin is healthy.
+tunnel_ready() {
+    curl -fsS -m 5 --noproxy '*' "http://${METRICS_CHECK}/ready" >/dev/null 2>&1 || return 1
+    [[ -n ${PUBLIC_HEALTH_URL:-} ]] || return 0
+    local status proxy="${HTTPS_PROXY:-}"
+    status=$(curl -s -m 10 --proxy "${proxy/#socks5:/socks5h:}" -o /dev/null \
+        -w '%{http_code}' "$PUBLIC_HEALTH_URL") || return 0
+    # A local outage, blocked check or DNS/proxy failure isn't evidence
+    # that the tunnel is stale. Don't restart the connector for those.
+    if [[ $status == 5?? ]] && curl -fsS -m 4 --noproxy '*' "$PORTAL_URL/healthz" >/dev/null 2>&1; then
+        echo "Public health returned $status; LAN origin is healthy" >&2
+        return 1
+    fi
+    return 0
+}
+
+(
+    fails=0
+    sleep 60
+    while true; do
+        if tunnel_ready; then
+            fails=0
+        else
+            fails=$((fails + 1))
+            if (( fails >= WATCHDOG_FAILS )); then
+                echo "Cloudflare tunnel unavailable (${fails}x); reconnecting" >&2
+                rm -f public-url public-url.tmp
+                docker stop -t 3 "$CONTAINER_NAME" >/dev/null 2>&1 || true
+                exit 0
+            fi
+        fi
+        sleep "$WATCHDOG_INTERVAL"
+    done
+) &
+watchdog=$!
+
 # A named tunnel has a fixed public URL. Pass credentials by environment, not argv.
 if [[ -n ${CLOUDFLARED_TUNNEL_TOKEN:-} ]]; then
-    # Named tunnels publish a stable URL configured via PORTAL_URL in eft-shtab env;
-    # ensure no stale trycloudflare URL file shadows it.
     rm -f public-url public-url.tmp
     export TUNNEL_TOKEN="$CLOUDFLARED_TUNNEL_TOKEN"
     docker_args+=(-e TUNNEL_TOKEN)
@@ -57,29 +92,7 @@ if [[ -n ${CLOUDFLARED_TUNNEL_TOKEN:-} ]]; then
     exit $?
 fi
 
-# Mode 2: Ephemeral Cloudflare Quick Tunnel fallback (trycloudflare.com).
-# Health watchdog checks cloudflared local /ready endpoint; if edge disconnects
-# for too long, drop stale public-url and stop the container so systemd restarts fast.
-(
-    grace=60
-    fails=0
-    sleep "$grace"
-    while true; do
-        sleep "$WATCHDOG_INTERVAL"
-        if curl -fsS -m 5 "http://${METRICS_CHECK}/ready" >/dev/null 2>&1; then
-            fails=0
-        else
-            fails=$((fails + 1))
-            if (( fails >= WATCHDOG_FAILS )); then
-                echo "Cloudflared quick tunnel edge not ready (${fails}x); clearing stale public-url and restarting" >&2
-                rm -f public-url public-url.tmp
-                docker stop -t 3 "$CONTAINER_NAME" >/dev/null 2>&1 || true
-                exit 0
-            fi
-        fi
-    done
-) &
-watchdog=$!
+# Ephemeral Quick Tunnel: wait for a registered connection before publishing.
 
 address=""
 docker "${docker_args[@]}" "$IMAGE" tunnel --no-autoupdate \

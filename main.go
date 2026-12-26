@@ -96,7 +96,9 @@ func (s *server) background(ctx context.Context) {
 			log.Printf("catalog: %s", s.idx.Notice())
 		}
 		if s.idx.current.Load() != before {
-			s.loadTasks()
+			if err := s.reloadTasks(); err != nil {
+				log.Printf("catalog: %v", err)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -223,7 +225,7 @@ func run(ctx context.Context) error {
 	return err
 }
 
-const appVersion = "2.4.0"
+const appVersion = "2.5.0"
 const userAgent = "Shtab/" + appVersion
 
 func main() {

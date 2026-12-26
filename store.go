@@ -202,12 +202,7 @@ func (s *server) init() error {
 	for i := range s.state.Players {
 		s.playerRev[s.state.Players[i].ID] = s.state.Revision
 		syncPlayerKeys(&s.state.Players[i])
-		if len(s.state.Players[i].Modifiers) > 0 {
-			if cleanIDs, flags, problem := computeModifierFlags(s.state.Players[i].Modifiers); problem == "" {
-				s.state.Players[i].Modifiers = cleanIDs
-				s.state.Players[i].ModifierFlags = flags
-			}
-		}
+		syncModifierFlags(&s.state.Players[i])
 	}
 	for uid := range s.admins {
 		var id string
@@ -556,12 +551,18 @@ func (s *server) doUndoLocked(id string) (State, error) {
 	if err = json.Unmarshal(snap, &prev); err != nil {
 		return State{}, storage(err)
 	}
+	for i := range prev.Players {
+		syncModifierFlags(&prev.Players[i])
+	}
 	next := prev
 	if prev.Revision+1 != s.state.Revision {
 		var after State
 		if result != nil {
 			if err = json.Unmarshal(result, &after); err != nil {
 				return State{}, storage(err)
+			}
+			for i := range after.Players {
+				syncModifierFlags(&after.Players[i])
 			}
 		}
 		next = State{}
@@ -1427,7 +1428,7 @@ func resolveMapAlias(c Catalog, raw string) string {
 		"streets": "streets-of-tarkov", "streetsoftarkov": "streets-of-tarkov", "tarkovstreets": "streets-of-tarkov", "city": "streets-of-tarkov", "улицы": "streets-of-tarkov", "улицытаркова": "streets-of-tarkov",
 		"labs": "labs", "laboratory": "labs", "laboratorydark": "labs", "thelab": "labs", "thelabdark": "labs", "лаба": "labs", "лаборатория": "labs",
 		"terminal": "terminal", "терминал": "terminal",
-		"eotl": "end-of-the-line", "endoftheline": "end-of-the-line", "metro": "end-of-the-line", "depot": "end-of-the-line", "конечная": "end-of-the-line",
+		"eotl": "end-of-the-line", "endoftheline": "end-of-the-line", "endofline": "end-of-the-line", "metro": "end-of-the-line", "depot": "end-of-the-line", "конечная": "end-of-the-line",
 	}
 	if target, ok := aliases[q]; ok {
 		if c.location(target) != nil {

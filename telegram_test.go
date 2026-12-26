@@ -908,9 +908,9 @@ func TestTelegramModsWipeAndAdminAFK(t *testing.T) {
 
 	// 1. /mods toggle keeps user on /mods sub-panel.
 	modsPanel := tgModsPanel(s.View(lead), b.modifiers(), b.portalURL())
-	noFleaData := findButtonData(modsPanel, "Без барахолки")
+	noFleaData := findButtonData(modsPanel, "Неработающая барахолка")
 	if noFleaData == "" {
-		t.Fatal("missing 'Без барахолки' quick toggle in /mods")
+		t.Fatal("missing no-flea quick toggle in /mods")
 	}
 	api.reset()
 	b.handle(context.Background(), dmCallbackUpdate(99, "Ветер", 90, noFleaData))

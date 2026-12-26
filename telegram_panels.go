@@ -228,7 +228,11 @@ func tgExitLine(e Exit) string {
 	case "no":
 		verdict = "не подходит"
 	}
-	return e.Name + " — " + verdict + ". " + e.Reason
+	name := e.Name
+	if e.RequiresUN {
+		name += " (нужен нейтралитет ООН)"
+	}
+	return name + " — " + verdict + ". " + e.Reason
 }
 
 func (b *tgBot) raidPanel(s State, group bool) tgPanel {
@@ -333,7 +337,7 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 					if exitRows >= maxGroupExitRows {
 						break
 					}
-					if !e.Closed && e.Kind == "car" {
+					if !e.Closed && e.Kind == "car" && e.Verdict != "no" {
 						ref := tgExitRef(s.Raid, e)
 						p.row(s, "✓ "+tgClip(e.Name, 22), "yes "+ref, "🚗 Уехала", "close "+ref)
 						exitRows++
@@ -345,7 +349,7 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 					if exitRows >= maxGroupExitRows {
 						break
 					}
-					if e.Closed || e.Kind == "car" || (e.Kind == "solo" && s.Raid.Group) {
+					if e.Closed || e.Kind == "car" || e.Verdict == "no" {
 						continue
 					}
 					ref := tgExitRef(s.Raid, e)
@@ -540,7 +544,7 @@ func tgNeeds(s State, after bool, page int) tgPanel {
 		op = "after"
 		p.text = "Итоги: " + tgStatus(v, s.Raid.Active) + ". Проверь в схроне FIR и зачёт заданий. «Вынес» спишет всё найденное из нужного, «Сброс» — только отметку находки. Частично: /settle 1 Салева"
 		if v.ModifierFlags.FIRPouch {
-			p.text += "\n🛡️ Активен Epsilon X (FIR в подсумке): кнопка «Погиб — сбросить» сохранит FIR-находки в подсумке."
+			p.text += "\nEpsilon X: после гибели FIR-отметки останутся на проверку. Зачти только то, что действительно было в подсумке."
 		}
 		p.row(s, "✅ Вышел — зачесть всё", "settleS "+curPage, "💀 Погиб — сбросить", "settleD "+curPage)
 		if s.Raid.Active {
@@ -633,6 +637,27 @@ func tgMaps(s State, c Catalog) tgPanel {
 	return p
 }
 
+func tgGuidingHand(s State, c Catalog) tgPanel {
+	v := tgPlayer(s)
+	intro := c.guide("eotl-route")
+	p := tgText(intro.Title + "\n\n" + intro.Text + "\n" + intro.URL)
+	for _, g := range c.Guides {
+		if g.Kind != "quest" || !strings.HasPrefix(g.ID, "eotl-") {
+			continue
+		}
+		label := g.Title
+		if slices.Contains(v.Done, g.ID) {
+			label = "Сдано · " + label
+		} else if slices.Contains(v.Tasks, g.ID) {
+			label = "В работе · " + label
+		}
+		p.row(s, label, "guide "+tgRef(g.ID)+" eotl")
+	}
+	p.row(s, "Все задания", "quest")
+	p.home(s)
+	return p
+}
+
 func tgQuests(s State, c Catalog, page int, query string) tgPanel {
 	v := tgPlayer(s)
 	p := tgText("Задания: открой карточку, чтобы взять или отметить сдачу.\n/quest название — искать. Нет задания? /goal текст")
@@ -656,7 +681,7 @@ func tgQuests(s State, c Catalog, page int, query string) tgPanel {
 			if slices.Contains(v.Done, g.ID) {
 				return 3
 			}
-			if g.Map == s.Raid.Map {
+			if g.onMap(s.Raid.Map) {
 				return 1
 			}
 			return 2
@@ -690,6 +715,7 @@ func tgQuests(s State, c Catalog, page int, query string) tgPanel {
 	}
 	if query == "" {
 		p.pages(s, "quest", start, end, len(list))
+		p.row(s, "Конец пути · На поводу", "eotl")
 	} else {
 		p.row(s, "Все задания", "quest")
 	}
@@ -731,6 +757,10 @@ func tgGuidePanel(s State, g Guide, page int) tgPanel {
 	p := tgText(t.String())
 	ref := tgRef(g.ID)
 	pageStr := strconv.Itoa(max(0, page))
+	back := "quest " + pageStr
+	if page < 0 {
+		pageStr, back = "eotl", "eotl"
+	}
 	hasBundle := len(needs) > 0 || len(keys) > 0
 	if slices.Contains(v.Done, g.ID) {
 		p.row(s, "Вернуть в работу", "reopen "+ref+" "+pageStr)
@@ -746,7 +776,7 @@ func tgGuidePanel(s State, g Guide, page int) tgPanel {
 			p.row(s, "Взять задание", "task "+ref+" "+pageStr)
 		}
 	}
-	p.row(s, "‹ К заданиям", "quest "+pageStr, "Итоги", "after")
+	p.row(s, "‹ К заданиям", back, "Итоги", "after")
 	p.home(s)
 	return p
 }

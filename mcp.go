@@ -144,7 +144,7 @@ func (s *server) callTool(name string, args map[string]string) (any, string, str
 		}
 		var cards []Guide
 		for _, g := range cat.Guides {
-			if g.Map == m.ID {
+			if g.onMap(m.ID) {
 				cards = append(cards, g)
 			}
 		}

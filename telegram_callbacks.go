@@ -26,6 +26,8 @@ func (b *tgBot) page(s State, op string, page int) tgPanel {
 		return tgMaps(s, b.h.Catalog())
 	case "quest":
 		return tgQuests(s, b.h.Catalog(), page, "")
+	case "eotl":
+		return tgGuidingHand(s, b.h.Catalog())
 	case "loot":
 		return tgLoot(s, page)
 	case "exit":
@@ -71,7 +73,12 @@ func tgHintPanel(data string) (string, int) {
 	switch op {
 	case "exit", "yes", "no", "close", "open":
 		return "exit", lastPage
+	case "eotl":
+		return "eotl", 0
 	case "quest", "guide", "task", "drop", "done", "reopen", "bundle":
+		if strings.HasSuffix(arg, " eotl") {
+			return "eotl", 0
+		}
 		return "quest", lastPage
 	case "need", "inc", "dec":
 		return "need", lastPage
@@ -186,7 +193,7 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 	notice := ""
 
 	switch op {
-	case "raid", "me", "plan", "help", "exit", "next", "map", "quest", "loot", "need", "after", "keys", "mods", "squad":
+	case "raid", "me", "plan", "help", "exit", "next", "map", "quest", "eotl", "loot", "need", "after", "keys", "mods", "squad":
 		view, page = op, tgParsePage(arg)
 
 	case "wipec":
@@ -229,7 +236,7 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 		a = Action{Kind: "settle_all", Value: "dead", On: true}
 		view, page = "after", tgParsePage(arg)
 		if tgPlayer(s).ModifierFlags.FIRPouch {
-			notice = "Сброшено (FIR в подсумке сохранены)"
+			notice = "Сверь оставшиеся FIR-отметки с подсумком"
 		} else {
 			notice = "Находки сброшены"
 		}
@@ -256,6 +263,9 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 		ref, pageStr := tgSplit(arg)
 		pg := tgParsePage(pageStr)
 		view, page = "quest", pg
+		if pageStr == "eotl" {
+			view, pg = "eotl", -1
+		}
 		for _, g := range b.h.Catalog().Guides {
 			if g.Kind != "quest" || tgRef(g.ID) != ref {
 				continue

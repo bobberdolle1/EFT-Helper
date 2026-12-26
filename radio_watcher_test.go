@@ -48,6 +48,10 @@ func TestNormalizeEFTMap(t *testing.T) {
 		{"End of the Line", "end-of-the-line"},
 		{"EOTL", "end-of-the-line"},
 		{"Конечная", "end-of-the-line"},
+		{"Конец пути", "end-of-the-line"},
+		{"End_of_line", "end-of-the-line"},
+		{"end_of_line_preset", "end-of-the-line"},
+		{"6abfb97d7cf98258c40ebf11", "end-of-the-line"},
 		{"5714dc692459777137212e12", "streets-of-tarkov"},
 		{"unknown_future_map_999", ""},
 	}

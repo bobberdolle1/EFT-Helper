@@ -742,7 +742,9 @@ func (s *server) handler() http.Handler {
 		} else {
 			err = s.idx.Refresh(jobCtx)
 		}
-		s.loadTasks()
+		if updateErr := s.reloadTasks(); err == nil {
+			err = updateErr
+		}
 		if err != nil {
 			fail(w, 502, "Не удалось обновить справочник: "+err.Error())
 			return
