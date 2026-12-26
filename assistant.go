@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const defaultAIModel = "openai-codex/gpt-6-luna"
@@ -63,44 +64,67 @@ func controlSocketPath(dir string) string {
 	return path
 }
 
+// Match whole words, allowing a Russian case ending on longer nouns.
+// Do not stem item identifiers or numbered quest parts.
+func guidePhrase(words []string) string {
+	var b strings.Builder
+	b.WriteByte(' ')
+	for _, word := range words {
+		last, size := utf8.DecodeLastRuneInString(word)
+		if strings.ContainsRune("аеёиоуыюя", last) && utf8.RuneCountInString(word) >= 5 {
+			word = word[:len(word)-size]
+		}
+		b.WriteString(word)
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
 func (s *server) evidence(query string) []Hit {
-	// Keep multi-word quest names intact even when buried in a long question.
 	split := func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '-' }
 	words := strings.FieldsFunc(strings.ToLower(query), split)
 	if len(words) > 1 {
-		phrase := " " + strings.Join(words, " ") + " "
-		var title string
+		phrase := guidePhrase(words)
+		var best Hit
 		for _, g := range s.Catalog().Guides {
-			if len(g.Title) <= len(title) || len(g.Title) > len(query) {
+			if len(g.Title) <= len(best.Title) {
 				continue
 			}
-			name := strings.Join(strings.FieldsFunc(strings.ToLower(g.Title), split), " ")
-			if name != "" && strings.Contains(phrase, " "+name+" ") {
-				title = g.Title
+			name := guidePhrase(strings.FieldsFunc(strings.ToLower(g.Title), split))
+			if len(name) > 1 && strings.Contains(phrase, name) {
+				best = Hit{g.Title, g.Text, g.URL}
 			}
 		}
-		if title != "" {
-			if hits := s.Search(title); len(hits) != 0 {
-				return hits[:min(len(hits), 3)]
-			}
+		if best.Title != "" {
+			// A second search by title also returns quests that merely mention it.
+			return []Hit{best}
 		}
 	}
 	hits := s.Search(query)
-	if len(hits) >= 3 {
-		return hits[:3]
+	if len(hits) > 0 || len(words) < 2 {
+		return hits[:min(len(hits), 3)]
 	}
-	slices.SortStableFunc(words, func(x, y string) int { return len(y) - len(x) })
-	for _, word := range words[:min(len(words), 6)] {
-		if len([]rune(word)) < 3 {
-			continue
+
+	// A natural-language question rarely matches a whole catalog row.
+	// Rank by distinct words in titles, not by byte length of Russian prose.
+	terms := make([]string, 0, len(words))
+	for _, word := range words {
+		key := catalogKey(word)
+		if utf8.RuneCountInString(key) >= 3 && !slices.Contains(terms, key) {
+			terms = append(terms, key)
 		}
-		for _, h := range s.Search(word) {
-			if !slices.Contains(hits, h) {
+	}
+	slices.SortStableFunc(terms, func(x, y string) int {
+		return utf8.RuneCountInString(y) - utf8.RuneCountInString(x)
+	})
+	for _, term := range terms[:min(len(terms), 8)] {
+		for _, h := range s.Search(term) {
+			if strings.Contains(catalogKey(h.Title), term) && !slices.Contains(hits, h) {
 				hits = append(hits, h)
 				break
 			}
 		}
-		if len(hits) >= 3 {
+		if len(hits) == 3 {
 			break
 		}
 	}
@@ -452,19 +476,21 @@ func complete(ctx context.Context, omp, dir string, body []byte) answer {
 }
 
 func bridge(ctx context.Context, host string) error {
+	radioCfg := defaultRadioConfig()
+	os.Unsetenv("EFT_RADIO_TOKEN")
+	if radioCfg.SSHHost == "" {
+		radioCfg.SSHHost = host
+	}
 	omp, err := exec.LookPath("omp")
 	if err != nil {
-		return err
+		log.Print("OMP unavailable; starting radio without AI")
+		return runRadioCompanion(ctx, radioCfg)
 	}
 	dir, err := os.MkdirTemp("", "eft-radio-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	radioCfg := defaultRadioConfig()
-	if radioCfg.SSHHost == "" {
-		radioCfg.SSHHost = host
-	}
 	startRadioInBackground(ctx, radioCfg)
 	remoteBin := env("EFT_REMOTE_BIN", ".local/bin/eft-shtab")
 	for ctx.Err() == nil {

@@ -108,31 +108,31 @@ func tgHintPanel(data string) (string, int) {
 	}
 }
 
-// tgOperation validates callback data against the current raid and target.
-// Non-conflicting taps NEVER fail on global Revision; only truly destructive/global
-// ops (reset, choose, recmap) enforce global Revision. Item settle taps verify
-// that the referenced item still exists with an unsettled finding.
-func tgOperation(s State, data string) (string, string) {
+// Validate the season, raid and target; only global actions require the
+// entire squad to be unchanged since the button was shown.
+func tgOperation(s State, data string) (string, string, *int64) {
 	raid, rest, ok := strings.Cut(data, ":")
-	if !ok || raid != strconv.FormatInt(int64(s.Raid.Number), 36) {
-		return "", ""
+	if !ok || raid != tgRaidRef(s) {
+		return "", "", nil
 	}
 	revision, raw, ok := strings.Cut(rest, ":")
 	if !ok {
-		return "", ""
+		return "", "", nil
 	}
 	op, arg := tgSplit(raw)
-	if op == "" {
-		return "", ""
-	}
-	if tgStrictOp(op) && revision != strconv.FormatInt(s.Revision, 36) {
-		return "", ""
+	var rev *int64
+	if tgVersionedOp(op) {
+		n, err := strconv.ParseInt(revision, 36, 64)
+		if err != nil || n < 0 || n > s.Revision || tgStrictOp(op) && n != s.Revision {
+			return "", "", nil
+		}
+		rev = &n
 	}
 	if op == "take" || op == "discard" {
 		ref, _ := tgSplit(arg)
 		me := player(s, s.Me)
 		if me == nil {
-			return "", ""
+			return "", "", nil
 		}
 		found := false
 		for _, n := range me.Needs {
@@ -142,10 +142,10 @@ func tgOperation(s State, data string) (string, string) {
 			}
 		}
 		if !found {
-			return "", ""
+			return "", "", nil
 		}
 	}
-	return op, arg
+	return op, arg, rev
 }
 
 func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback, private bool) {
@@ -154,7 +154,7 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 		b.answer(ctx, cb.ID, "Это старая карточка. Открой /raid.")
 		return
 	}
-	op, arg := tgOperation(s, cb.Data)
+	op, arg, rev := tgOperation(s, cb.Data)
 	if op == "" {
 		b.answer(ctx, cb.ID, "Данные обновились. Проверь и нажми ещё раз.")
 		if private {
@@ -251,6 +251,15 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 				}
 				return
 			}
+			me := tgPlayer(s)
+			if slices.Contains(me.Done, g.ID) != (op == "reopen") ||
+				(op == "drop" || op == "done") && !slices.Contains(me.Tasks, g.ID) {
+				b.answer(ctx, cb.ID, "Статус задания уже изменился.")
+				if private {
+					b.edit(ctx, chat, msg, tgGuidePanel(s, g, pg))
+				}
+				return
+			}
 			switch op {
 			case "bundle":
 				a = Action{Kind: "add_quest_bundle", Value: g.ID, On: true}
@@ -275,7 +284,7 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 		pg := tgParsePage(pageStr)
 		view, page = "exit", pg
 		for _, e := range s.Raid.Exits {
-			if tgRef(norm(e.Name)) == ref {
+			if tgExitRef(s.Raid, e) == ref {
 				if op == "close" || op == "open" {
 					a = Action{Kind: "closeExit", Value: e.Name, On: op == "close"}
 				} else {
@@ -448,11 +457,7 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 	}
 	if a.Kind != "" {
 		a.Raid = s.Raid.Number
-		// ONLY send global Revision on truly destructive/global ops (next, map).
-		if a.Kind == "next" || a.Kind == "map" {
-			rev := s.Revision
-			a.Revision = &rev
-		}
+		a.Revision = rev
 		updated, err := b.h.Do(id, a)
 		if err != nil {
 			b.answer(ctx, cb.ID, err.Error())

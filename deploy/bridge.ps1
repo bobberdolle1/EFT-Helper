@@ -1,11 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    EFT Radio (v2.1) — 100% BattlEye-safe Windows Companion launcher & controller.
+    EFT Radio — Windows companion launcher and controller.
     Supports:
       1) Friend Mode (zero SSH, zero Go compiler needed with prebuilt eft-radio.exe):
-         .\deploy\bridge.ps1 -PortalUrl https://... -Token <radio-token>
+         .\deploy\bridge.ps1 -PortalUrl https://...   (paste token at the secure prompt)
       2) Admin Mode (SSH AI bridge + passive EFT log/PrtScn GPS/hotkey watcher):
-         .\deploy\bridge.ps1 -Destination user@host [-PortalUrl https://... -Token <radio-token>]
+         .\deploy\bridge.ps1 -Destination user@host [-PortalUrl https://...]
          (also accepts positional user@host for backward compatibility with v2.0!)
       3) Operations & Diagnostics (no more silent black-box .vbs failures!):
          .\deploy\bridge.ps1 -Status
@@ -13,14 +13,14 @@
          .\deploy\bridge.ps1 -Stop
 
 .DESCRIPTION
-    Strictly passive & ToS-safe: reads EFT Logs/ and Screenshots/ read-only and registers
-    standard Windows global hotkeys (Ctrl+Alt+1..5). Zero memory reads, zero overlays,
-    zero hooks, zero simulated inputs.
+    Reads EFT logs and screenshot filenames, registers Windows global hotkeys.
+    -PruneNavShots explicitly opts into deleting processed screenshots.
+    No game memory reads, overlays, hooks or simulated inputs. No anti-cheat guarantees.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
     [Parameter(ParameterSetName = 'Run', Position = 0)]
-    [ValidatePattern('^$|^[\w.-]+@[\w.-]+$')]
+    [ValidatePattern('^$|^[\w.][\w.-]*@[\w.-]+$')]
     [string]$Destination = '',
 
     [Parameter(ParameterSetName = 'Run')]
@@ -80,11 +80,15 @@ $logFile      = Join-Path $folder 'radio.log'
 $stderrLog    = Join-Path $folder 'radio-stderr.log'
 $launcherBat  = Join-Path $folder 'run-radio.cmd'
 $metaFile     = Join-Path $folder 'radio-config.json'
-$startupVbs   = Join-Path ([Environment]::GetFolderPath('Startup')) 'EFT Radio.vbs'
+$startup      = [Environment]::GetFolderPath('Startup')
+$startupVbs   = Join-Path $startup 'EFT Radio.vbs'
+$startupLink  = Join-Path $startup 'EFT Radio.lnk'
+$launcher     = Join-Path $folder 'run-radio.ps1'
+$profileFile  = Join-Path $folder 'radio-settings.dpapi'
 
 function Get-EftRadioProcesses {
     Get-Process -Name 'eft-radio' -ErrorAction SilentlyContinue | Where-Object {
-        try { $_.Path -eq $exe } catch { $true }
+        try { $_.Path -eq $exe } catch { $false }
     }
 }
 
@@ -103,9 +107,11 @@ function Stop-EftRadio {
         }
         Write-Host '[eft-radio] Stopped.' -ForegroundColor Green
     }
-    if ($RemoveAutostart -and (Test-Path -LiteralPath $startupVbs)) {
-        Remove-Item -LiteralPath $startupVbs -Force
-        Write-Host "[eft-radio] Removed Startup launcher: $startupVbs" -ForegroundColor DarkGray
+    if ($RemoveAutostart) {
+        # The previous .cmd could contain a plaintext bearer token.
+        foreach ($file in @($startupLink, $startupVbs, $launcherBat, $launcher, $profileFile)) {
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+        }
     }
 }
 
@@ -123,11 +129,11 @@ function Show-EftRadioStatus {
     }
 
     Write-Host "  Binary  : $exe ($(if (Test-Path -LiteralPath $exe) { 'present' } else { 'missing' }))"
-    Write-Host "  Autostart: $(if (Test-Path -LiteralPath $startupVbs) { "enabled ($startupVbs)" } else { 'disabled' })"
+    Write-Host "  Autostart: $(if (Test-Path -LiteralPath $startupLink) { 'enabled' } elseif (Test-Path -LiteralPath $startupVbs) { 'legacy (re-run setup)' } else { 'disabled' })"
 
     if (Test-Path -LiteralPath $metaFile) {
         try {
-            $meta = Get-Content -LiteralPath $metaFile -Raw | ConvertFrom-Json
+            $meta = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
             Write-Host "  Mode    : $($meta.mode)"
             if ($meta.portalUrl) { Write-Host "  Portal  : $($meta.portalUrl)" }
             if ($meta.destination) { Write-Host "  SSH     : $($meta.destination)" }
@@ -169,14 +175,13 @@ function Show-EftRadioLogs {
 function Resolve-BinarySource {
     param([string]$ExplicitPath)
     $candidates = @()
-    if ($ExplicitPath) { $candidates += $ExplicitPath }
-    if ($PSScriptRoot) {
-        $candidates += (Join-Path $PSScriptRoot '..\dist\eft-radio.exe')
+    if ($ExplicitPath) {
+        $candidates += $ExplicitPath
+    } else {
         $candidates += (Join-Path $PSScriptRoot 'eft-radio.exe')
+        $candidates += (Join-Path $PSScriptRoot '..\dist\eft-radio.exe')
+        $candidates += $exe
     }
-    $candidates += (Join-Path (Get-Location).Path 'eft-radio.exe')
-    $candidates += (Join-Path (Get-Location).Path 'dist\eft-radio.exe')
-    $candidates += $exe
 
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
@@ -192,12 +197,35 @@ Admins/devs: build with: go build -trimpath -ldflags="-s -w" -o dist/eft-radio.e
 "@
 }
 
-function Format-CmdArg {
-    param([string]$Value)
-    if ($Value -match '[\s"&|<>^()]') {
-        return '"' + $Value.Replace('"', '""') + '"'
+# This block is also the entire UTF-8 startup script. Arguments and user paths
+# are data, never interpolated into shell commands or saved in the shortcut.
+$launch = {
+    param($settings, [bool]$interactive = $false)
+    $ErrorActionPreference = 'Stop'
+    $folder = Join-Path $env:LOCALAPPDATA 'EftShtab'
+    $exe = Join-Path $folder 'eft-radio.exe'
+    if ($null -eq $settings) {
+        $cipher = Get-Content -LiteralPath (Join-Path $folder 'radio-settings.dpapi') -Raw -Encoding UTF8
+        $secure = ConvertTo-SecureString -String $cipher.Trim()
+        $settings = [System.Net.NetworkCredential]::new('', $secure).Password | ConvertFrom-Json
     }
-    return $Value
+    $arguments = @('radio')
+    if ($settings.EFT_SSH_HOST) { $arguments = @('bridge', $settings.EFT_SSH_HOST) }
+    $saved = @{}
+    try {
+        foreach ($entry in $settings.PSObject.Properties) {
+            $saved[$entry.Name] = [Environment]::GetEnvironmentVariable($entry.Name)
+            [Environment]::SetEnvironmentVariable($entry.Name, $entry.Value)
+        }
+        if ($interactive) {
+            & $exe @arguments
+            return $LASTEXITCODE
+        }
+        Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $folder -WindowStyle Hidden `
+            -RedirectStandardError (Join-Path $folder 'radio-stderr.log')
+    } finally {
+        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+    }
 }
 
 # --- Dispatch control commands ---
@@ -221,71 +249,50 @@ if ($Stop) {
 
 $hasSSH    = -not [string]::IsNullOrWhiteSpace($Destination)
 $hasPortal = -not [string]::IsNullOrWhiteSpace($PortalUrl)
-$hasToken  = -not [string]::IsNullOrWhiteSpace($Token)
 
-if ($hasPortal -xor $hasToken) {
-    throw 'Friend/HTTP mode requires BOTH -PortalUrl and -Token (copy them from Web UI -> Профиль -> Рация).'
-}
+if (-not $hasPortal -and $Token) { throw 'Specify -PortalUrl together with -Token.' }
 if (-not $hasSSH -and -not $hasPortal) {
-    throw @"
-Specify either:
-  Friend mode (no SSH): .\deploy\bridge.ps1 -PortalUrl https://your-portal -Token <token>
-  Admin mode  (SSH+AI): .\deploy\bridge.ps1 -Destination user@host [-PortalUrl https://... -Token <token>]
-  Diagnostics         : .\deploy\bridge.ps1 -Status | -Logs | -Stop
-"@
+    throw 'Specify -PortalUrl https://your-portal or -Destination user@host. Diagnostics: -Status | -Logs | -Stop'
 }
 if ($hasPortal) {
     $PortalUrl = $PortalUrl.Trim().TrimEnd('/')
-    if ($PortalUrl -notmatch '^https?://') {
-        throw "Invalid -PortalUrl '$PortalUrl' (must start with http:// or https://)"
+    $uri = $null
+    if (-not [Uri]::TryCreate($PortalUrl, [UriKind]::Absolute, [ref]$uri) -or
+        $uri.Scheme -notin @('http','https') -or -not $uri.Host -or $uri.UserInfo -or
+        $uri.Query -or $uri.Fragment -or $PortalUrl -match '[\\\s?#]') {
+        throw 'Invalid -PortalUrl. Use the portal base URL without credentials, parameters or a login code.'
+    }
+    if ($uri.Scheme -eq 'http' -and -not $uri.IsLoopback) {
+        if ($uri.Host -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)' -or
+            $uri.HostNameType -ne [UriHostNameType]::IPv4) {
+            throw 'Use HTTPS outside a private network.'
+        }
+        Write-Warning 'HTTP does not encrypt the token. Use it only on a trusted LAN.'
+    }
+    if (-not $Token) {
+        $secret = Read-Host 'Вставь личный токен рации' -AsSecureString
+        $Token = [System.Net.NetworkCredential]::new('', $secret).Password
     }
     $Token = $Token.Trim()
+    if (-not $Token -or $Token -match '[^\x21-\x7e]') { throw 'Invalid radio token.' }
 }
 
 $mode = if ($hasSSH -and $hasPortal) { 'admin+http' } elseif ($hasSSH) { 'admin-ssh' } else { 'friend-http' }
 $sourceExe = Resolve-BinarySource -ExplicitPath $BinaryPath
 
 New-Item -Path $folder -ItemType Directory -Force | Out-Null
-Stop-EftRadio
+Stop-EftRadio -RemoveAutostart
 
 if ($sourceExe -ne $exe) {
     Copy-Item -LiteralPath $sourceExe -Destination $exe -Force
 }
 
-# Build CLI arguments & env variables for eft-radio.exe
-$radioFlags = [System.Collections.Generic.List[string]]::new()
-if ($hasPortal) {
-    $radioFlags.Add('-portal'); $radioFlags.Add($PortalUrl)
-    $radioFlags.Add('-token');  $radioFlags.Add($Token)
-}
-if ($hasSSH) {
-    $radioFlags.Add('-ssh'); $radioFlags.Add($Destination)
-}
-if ($LogsDir) {
-    $radioFlags.Add('-logs-dir'); $radioFlags.Add($LogsDir)
-}
-if ($ScreenshotsDir) {
-    $radioFlags.Add('-screenshots-dir'); $radioFlags.Add($ScreenshotsDir)
-}
-$radioFlags.Add('-log-file'); $radioFlags.Add($logFile)
-if ($Backfill)      { $radioFlags.Add('-backfill') }
-if ($PruneNavShots) { $radioFlags.Add('-prune-nav-shots') }
-if ($NoHotkeys)     { $radioFlags.Add('-hotkeys=false') }
-if ($NoBeep)        { $radioFlags.Add('-beep=false') }
-
-# In Admin mode (`bridge user@host`), pass companion env vars alongside `bridge` so
-# both the AI bridge and the passive EFT watcher run under one process.
-# In Friend mode, invoke `eft-radio.exe radio ...` directly (zero SSH, zero OMP needed).
-$argList = [System.Collections.Generic.List[string]]::new()
-if ($hasSSH) {
-    $argList.Add('bridge')
-    $argList.Add($Destination)
-} else {
-    $argList.Add('radio')
-    foreach ($f in $radioFlags) { $argList.Add($f) }
-}
-
-$envPairs = [ordered]@{
+# Resolve overrides before changing the working directory for startup.
+if ($LogsDir) { $LogsDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogsDir) }
+if ($ScreenshotsDir) { $ScreenshotsDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScreenshotsDir) }
+$settings = [pscustomobject]@{
+    'BOT_TOKEN'           = ''
+    'ADMIN_IDS'           = ''
     'EFT_PORTAL_URL'      = $PortalUrl
     'EFT_RADIO_TOKEN'     = $Token
     'EFT_SSH_HOST'        = $Destination
@@ -313,54 +320,26 @@ $meta = [ordered]@{
 }
 $meta | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $metaFile -Encoding UTF8
 
-# Write helper batch launcher inside %LOCALAPPDATA%\EftShtab (not in Startup directly so Startup only holds thin hidden .vbs)
-$cmdLines = [System.Collections.Generic.List[string]]::new()
-$cmdLines.Add('@echo off')
-$cmdLines.Add('setlocal')
-$cmdLines.Add('set "BOT_TOKEN="')
-$cmdLines.Add('set "ADMIN_IDS="')
-foreach ($k in $envPairs.Keys) {
-    $val = $envPairs[$k]
-    if ($null -ne $val -and $val -ne '') {
-        # Escape percent signs for cmd.exe
-        $safeVal = $val.Replace('%', '%%')
-        $cmdLines.Add("set `"$k=$safeVal`"")
-    }
-}
-$formattedArgs = ($argList | ForEach-Object { Format-CmdArg $_ }) -join ' '
-# Redirect stdout/stderr to a separate file so cmd.exe never locks radio.log while eft-radio.exe writes/rotates it.
-$cmdLines.Add("`"$exe`" $formattedArgs >> `"$stderrLog`" 2>&1")
-Set-Content -LiteralPath $launcherBat -Value ($cmdLines -join "`r`n") -Encoding ASCII
-
-# Restrict permissions on run-radio.cmd (holds bearer token) to current user only
-try {
-    & icacls.exe $launcherBat /inheritance:r /grant:r "${env:USERNAME}:(R,W)" | Out-Null
-} catch {
-    # Non-fatal on non-NTFS filesystems
-}
-
 if (-not $NoAutostart) {
-    $vbCommand = 'cmd.exe /c "' + $launcherBat + '"'
-    $vb = 'CreateObject("WScript.Shell").Run "' + $vbCommand.Replace('"', '""') + '", 0, False'
-    Set-Content -LiteralPath $startupVbs -Value $vb -Encoding Unicode
+    # DPAPI binds both the token and its destination to this Windows user.
+    $json = $settings | ConvertTo-Json -Compress
+    $secure = ConvertTo-SecureString -String $json -AsPlainText -Force
+    ConvertFrom-SecureString $secure | Set-Content -LiteralPath $profileFile -Encoding UTF8
+    [IO.File]::WriteAllText($launcher, $launch.ToString(), [Text.UTF8Encoding]::new($true))
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startupLink)
+    $link.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $link.WorkingDirectory = $folder
+    $link.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $launcher + '"'
+    $link.WindowStyle = 7
+    $link.Save()
 }
-
-# Clear sensitive server vars from current process before launch
-Remove-Item Env:BOT_TOKEN, Env:ADMIN_IDS -ErrorAction SilentlyContinue
 
 if ($Foreground) {
     Write-Host "[eft-radio] Starting in foreground ($mode)..." -ForegroundColor Cyan
-    foreach ($k in $envPairs.Keys) {
-        if ($envPairs[$k]) {
-            Set-Item -Path "Env:$k" -Value $envPairs[$k]
-        }
-    }
-    & $exe @argList
-    exit $LASTEXITCODE
+    exit (& $launch $settings $true)
 }
 
-# Start detached hidden launcher and verify it stays alive (never fail silently!)
-Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', "`"$launcherBat`"") -WindowStyle Hidden
+& $launch $settings
 Start-Sleep -Milliseconds 1200
 
 $running = @(Get-EftRadioProcesses)

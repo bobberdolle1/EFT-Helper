@@ -220,6 +220,115 @@ func extractInlineKeyboard(t *testing.T, body map[string]any) [][]map[string]any
 	return rows
 }
 
+func TestTelegramInviteToMiniApp(t *testing.T) {
+	s, lead, _ := squad(t)
+	s.botToken = "test-bot"
+	api := newFakeTelegramAPI(t, "squad_bot")
+	b := newTestBot(t, s, api, "https://shtab.example.com")
+	code, err := s.Invite(lead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.handle(context.Background(), dmMessageUpdate(101, "Грач", "/start "+code))
+	welcome := api.lastCall("sendMessage")
+	if welcome == nil || !strings.Contains(welcome.Body["text"].(string), "/web") {
+		t.Fatal("new squadmate has no way to discover /web from the invitation")
+	}
+
+	h := s.handler()
+	body, _ := json.Marshal(map[string]string{"initData": signMiniAppInitData(s.botToken, 101, "Грач", time.Now())})
+	login := httptest.NewRequest("POST", "https://shtab.example.com/api/auth/telegram", strings.NewReader(string(body)))
+	login.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, login)
+	cookies := w.Result().Cookies()
+	if w.Code != 200 || len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly ||
+		!cookies[0].Partitioned || cookies[0].SameSite != http.SameSiteNoneMode {
+		t.Fatal("Mini App session cannot persist in the Telegram Web iframe")
+	}
+	req := httptest.NewRequest("GET", "https://shtab.example.com/api/me", nil)
+	req.AddCookie(cookies[0])
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var info struct {
+		Authenticated bool
+		State         State
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil || !info.Authenticated ||
+		tgPlayer(info.State).Name != "Грач" || info.State.Admin {
+		t.Fatal("Mini App did not reopen the invited player's profile")
+	}
+	logout := httptest.NewRequest("POST", "https://shtab.example.com/api/logout", strings.NewReader("{}"))
+	logout.Header.Set("Content-Type", "application/json")
+	logout.Header.Set("Origin", "https://web.telegram.org")
+	logout.AddCookie(cookies[0])
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, logout)
+	if w.Code != http.StatusForbidden {
+		t.Fatal("framing the Mini App must not authorize cross-origin actions")
+	}
+}
+
+func TestTelegramManualExitAndSeasonChange(t *testing.T) {
+	s, lead, _ := squad(t)
+	api := newFakeTelegramAPI(t, "squad_bot")
+	b := newTestBot(t, s, api, "https://shtab.example.com")
+	ctx := context.Background()
+	move(t, s, lead, Action{Kind: "join", On: true})
+	// A location with no verified image or exits must still be playable.
+	s.cat.Maps = append(s.cat.Maps, Location{ID: "manual", Name: "Без схемы", Exits: []Exit{}})
+	move(t, s, lead, Action{Kind: "map", Value: "manual"})
+	st := move(t, s, lead, Action{Kind: "launch"})
+	for _, panel := range []tgPanel{tgMaps(st, s.Catalog()), b.raidPanel(st, true), tgExits(st, 0)} {
+		if !strings.Contains(panel.text, "/exit add") || strings.Contains(panel.text, "/pin") ||
+			findButtonData(panel, "Есть:") != "" || findButtonData(panel, "Уехала") != "" {
+			t.Fatalf("misleading panel without verified map data: %s", panel.text)
+		}
+	}
+	b.handle(ctx, dmMessageUpdate(99, "Ветер", "/exit add Точка эвакуации"))
+	panel := tgExits(s.View(lead), 0)
+	data := findButtonData(panel, "Есть: Точка эвакуации")
+	if data == "" {
+		t.Fatal("no confirmation button for manually added exit")
+	}
+	b.handle(ctx, dmCallbackUpdate(99, "Ветер", 50, data))
+	if exits := s.View(lead).Raid.Exits; len(exits) != 1 || exits[0].Verdict != "yes" {
+		t.Fatalf("manual confirmation failed: %+v", exits)
+	}
+
+	dead := findButtonData(b.raidPanel(st, false), "Погиб")
+	if dead == "" {
+		t.Fatal("missing outcome button in active raid")
+	}
+	if _, err := s.WipeSeason(lead); err != nil {
+		t.Fatal(err)
+	}
+	move(t, s, lead, Action{Kind: "join", On: true})
+	move(t, s, lead, Action{Kind: "launch"})
+	b.handle(ctx, dmCallbackUpdate(99, "Ветер", 50, dead))
+	if tgPlayer(s.View(lead)).Status != "alive" {
+		t.Fatal("old season button changed the new raid with the same number")
+	}
+}
+
+func TestTelegramStaleSettleCannotSpendNewFinding(t *testing.T) {
+	s, lead, buddy := squad(t)
+	api := newFakeTelegramAPI(t, "squad_bot")
+	b := newTestBot(t, s, api, "https://shtab.example.com")
+	move(t, s, lead, Action{Kind: "join", On: true})
+	move(t, s, lead, Action{Kind: "launch"})
+	move(t, s, lead, Action{Kind: "need", Value: "Бинт", Count: 3})
+	st := move(t, s, lead, Action{Kind: "found", Value: "Бинт", Count: 1})
+	data := findButtonData(tgNeeds(st, true, 0), "Вынес 1: Бинт")
+	move(t, s, buddy, Action{Kind: "goal", Value: "Ключ"})
+	b.handle(context.Background(), dmCallbackUpdate(99, "Ветер", 20, data))
+	move(t, s, lead, Action{Kind: "found", Value: "Бинт", Count: 1})
+	b.handle(context.Background(), dmCallbackUpdate(99, "Ветер", 20, data))
+	if n := tgPlayer(s.View(lead)).Needs[0]; n.Found != 1 || n.Count != 2 {
+		t.Fatalf("old settlement overwrote the new finding: %+v", n)
+	}
+}
+
 func TestTelegramGroupVisibility(t *testing.T) {
 	for _, c := range []tgChat{
 		{ID: -42, Type: "supergroup", Username: "public"},
@@ -250,19 +359,19 @@ func TestTelegramOldFindingCannotSettleDifferentItem(t *testing.T) {
 			}
 		}
 	}
-	if op, _ := tgOperation(s, click); op == "" {
+	if op, _, _ := tgOperation(s, click); op == "" {
 		t.Fatal("could not settle a current finding")
 	}
 	if err := s.apply(Catalog{}, "a", false, Action{Raid: 37, Kind: "settle", Value: "Ключ", Count: 1}); err != nil {
 		t.Fatal(err)
 	}
 	s.Revision++
-	if op, _ := tgOperation(s, click); op != "" {
+	if op, _, _ := tgOperation(s, click); op != "" {
 		t.Error("a repeated click can settle the next item")
 	}
 	s.Revision--
 	s.Raid.Number++
-	if op, _ := tgOperation(s, click); op != "" {
+	if op, _, _ := tgOperation(s, click); op != "" {
 		t.Error("old finding accepted in a different raid")
 	}
 }
@@ -348,7 +457,7 @@ func TestTelegramConcurrentCallbacksNoGlobalRevisionKickback(t *testing.T) {
 	if s.View(lead).Raid.Number != 2 {
 		t.Fatal("expected raid 2")
 	}
-	if op, _ := tgOperation(s.View(lead), yesData); op != "" {
+	if op, _, _ := tgOperation(s.View(lead), yesData); op != "" {
 		t.Errorf("stale button from Raid #1 was accepted in Raid #2: op=%q", op)
 	}
 }
@@ -361,6 +470,9 @@ func TestTelegramQuestPreservesPaginationAndBundle(t *testing.T) {
 	cat := s.Catalog()
 	// Open /quest page 1 (second page, 5 items per page).
 	st := s.View(lead)
+	if findButtonData(tgQuests(st, cat, 0, "операция водолей"), "Водолей") == "" {
+		t.Fatal("Russian quest search required typographic quotation marks")
+	}
 	qPanel := tgQuests(st, cat, 1, "")
 	if len(qPanel.rows) == 0 {
 		t.Fatal("expected quest rows on page 1")
@@ -455,6 +567,11 @@ func TestTelegramQuestPreservesPaginationAndBundle(t *testing.T) {
 	if len(me.Needs) == 0 || len(me.KeyList) == 0 {
 		t.Fatalf("add_quest_bundle did not add needs & keys: needs=%+v keys=%+v", me.Needs, me.KeyList)
 	}
+	move(t, s, lead, Action{Kind: "done", Value: aq.ID, On: true})
+	b.handle(context.Background(), dmCallbackUpdate(99, "Ветер", 78, bundleData))
+	if len(tgPlayer(s.View(lead)).Done) != 1 {
+		t.Fatal("stale loot button reopened a completed quest")
+	}
 }
 
 func TestTelegramSelectiveProtectContentAndMiniAppWeb(t *testing.T) {
@@ -474,7 +591,7 @@ func TestTelegramSelectiveProtectContentAndMiniAppWeb(t *testing.T) {
 		t.Error("/web must set protect_content=true")
 	}
 	webText, _ := webCall.Body["text"].(string)
-	if !strings.Contains(webText, "https://shtab.example.com/?code=") || !strings.Contains(webText, "<code>") {
+	if !strings.Contains(webText, "https://shtab.example.com/#code=") || !strings.Contains(webText, "<code>") {
 		t.Errorf("/web text missing magic link or <code> block:\n%s", webText)
 	}
 	webRows := extractInlineKeyboard(t, webCall.Body)
@@ -517,9 +634,25 @@ func TestTelegramSelectiveProtectContentAndMiniAppWeb(t *testing.T) {
 			t.Errorf("%s must have protect_content=true", cmd)
 		}
 		if cmd == "/radio" {
-			txt, _ := call.Body["text"].(string)
-			if !strings.Contains(txt, `.\deploy\bridge.ps1 -PortalUrl https://shtab.example.com -Token `) {
-				t.Errorf("/radio missing PowerShell friend-mode command:\n%s", txt)
+			var bridge, token string
+			for _, row := range extractInlineKeyboard(t, call.Body) {
+				for _, btn := range row {
+					copyData, _ := btn["copy_text"].(map[string]any)
+					text, _ := copyData["text"].(string)
+					if strings.Contains(text, "bridge.ps1") {
+						bridge = text
+					} else if text != "" {
+						token = text
+					}
+				}
+			}
+			if !strings.Contains(bridge, `-File .\bridge.ps1 -PortalUrl 'https://shtab.example.com'`) ||
+				s.whoRadio(token) != lead || strings.Contains(bridge, token) {
+				t.Fatal("expected usable commands with a separate personal token outside PowerShell history")
+			}
+			b.handle(context.Background(), dmMessageUpdate(99, "Ветер", "/radio revok"))
+			if s.whoRadio(token) != lead {
+				t.Fatal("mistyped command invalidated the active radio token")
 			}
 		}
 	}

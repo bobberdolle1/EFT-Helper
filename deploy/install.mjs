@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 // Resolve .env and deployment artifacts from the repository root, even outside the repo.
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 
-const DEFAULT_NO_PROXY = 'json.tarkov.dev,status.escapefromtarkov.com,tarkovtracker.org,127.0.0.1,localhost';
+const DEFAULT_NO_PROXY = 'status.escapefromtarkov.com,tarkovtracker.org,127.0.0.1,localhost';
 const DEFAULT_CLOUDFLARED_IMAGE = 'cloudflare/cloudflared:2026.9.1';
 
 const rawArgs = process.argv.slice(2);
@@ -95,7 +95,10 @@ const shareNoProxy = mergeNoProxy(serviceNoProxy, [listenUrl.hostname]);
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: 'inherit', ...opts });
 
 if (!skipBuild) {
-  console.log('==> [1/6] Running go test -race ./... and go vet ./...');
+  console.log('==> [1/6] Checking scripts, running go test -race ./... and go vet ./...');
+  for (const script of ['web/app.js', 'web/map.js', 'web/atlas-data.js', 'deploy/install.mjs']) {
+    run(process.execPath, ['--check', script]);
+  }
   run('go', ['test', '-race', './...']);
   run('go', ['vet', './...']);
 
@@ -146,7 +149,12 @@ if (CLOUDFLARED_TUNNEL_TOKEN) {
 console.log(`==> [3/6] Preparing remote directories, env files, and pre-deploy backup on ${host}...`);
 ssh('set -eu; umask 077; mkdir -p .local/bin .config/systemd/user; install -d -m700 .config/eft-shtab .local/share/eft-shtab .local/share/eft-shtab/backup');
 ssh('umask 077; cat > .config/eft-shtab/env.new && mv .config/eft-shtab/env.new .config/eft-shtab/env', `${envLines.join('\n')}\n`);
-ssh('umask 077; cat > .config/eft-shtab/share-env.new && mv .config/eft-shtab/share-env.new .config/eft-shtab/share-env', `${shareEnvLines.join('\n')}\n`);
+// Preserve Quick Tunnel URLs and existing cookies on application-only releases.
+const updateShare = file => `set -eu; umask 077
+cat > ${file}.new
+if ! cmp -s ${file}.new ${file}; then touch .config/eft-shtab/restart-share; fi
+mv ${file}.new ${file}`;
+ssh(updateShare('.config/eft-shtab/share-env'), `${shareEnvLines.join('\n')}\n`);
 
 // Save previous binary for automatic rollback and create a consistent pre-deploy SQLite snapshot.
 ssh(`set -eu
@@ -172,7 +180,8 @@ finally:
     src.close()
 PY
   else
-    cp -f "$DB" "$SNAP"
+    echo "Install sqlite3 or python3 to back up the live WAL database." >&2
+    exit 1
   fi
   chmod 600 "$SNAP"
   echo "Pre-deploy DB snapshot saved: $SNAP"
@@ -182,12 +191,11 @@ fi
 console.log('==> [4/6] Uploading binary, systemd units, and tunnel wrapper...');
 run('scp', ['-q', '-oBatchMode=yes', 'dist/eft-shtab', `${host}:.local/bin/eft-shtab.new`]);
 ssh('umask 022; tr -d "\\r" > .config/systemd/user/eft-shtab.service.new && mv .config/systemd/user/eft-shtab.service.new .config/systemd/user/eft-shtab.service', readFileSync('deploy/eft-shtab.service'));
-ssh('umask 022; tr -d "\\r" > .config/systemd/user/eft-share.service.new && mv .config/systemd/user/eft-share.service.new .config/systemd/user/eft-share.service', readFileSync('deploy/eft-share.service'));
-ssh('umask 077; tr -d "\\r" > .local/bin/eft-share.new && chmod 700 .local/bin/eft-share.new && mv .local/bin/eft-share.new .local/bin/eft-share', readFileSync('deploy/eft-share'));
+ssh(updateShare('.config/systemd/user/eft-share.service'), readFileSync('deploy/eft-share.service', 'utf8').replaceAll('\r', ''));
+ssh(updateShare('.local/bin/eft-share') + '\nchmod 700 .local/bin/eft-share', readFileSync('deploy/eft-share', 'utf8').replaceAll('\r', ''));
 
 console.log('==> [5/6] Activating release and polling /healthz (with automatic rollback)...');
 const healthUrlLan = `http://${listenUrl.host}/healthz`;
-const healthUrlLocal = `http://127.0.0.1:${listenUrl.port}/healthz`;
 const shareEnabled = share || Boolean(CLOUDFLARED_TUNNEL_TOKEN);
 
 ssh(`set -eu
@@ -203,32 +211,37 @@ if command -v loginctl >/dev/null 2>&1; then
   fi
 fi
 
-systemctl --user restart eft-shtab
-
 OK=0
-for i in $(seq 1 15); do
-  if curl -fsS -m 2 '${healthUrlLocal}' >/dev/null 2>&1 || curl -fsS -m 2 '${healthUrlLan}' >/dev/null 2>&1; then
-    OK=1
-    break
-  fi
-  sleep 1
-done
+if systemctl --user restart eft-shtab; then
+  for i in $(seq 1 15); do
+    if systemctl --user is-active --quiet eft-shtab && curl -fsS -m 2 '${healthUrlLan}' >/dev/null 2>&1; then
+      OK=1
+      break
+    fi
+    sleep 1
+  done
+fi
 
 if [ "$OK" -ne 1 ]; then
   echo "ERROR: eft-shtab failed /healthz check within 15s!" >&2
   journalctl --user -u eft-shtab.service --no-pager -n 40 >&2 || true
   if [ -f .local/bin/eft-shtab.prev ]; then
     echo "Rolling back to .local/bin/eft-shtab.prev..." >&2
-    cp -f .local/bin/eft-shtab.prev .local/bin/eft-shtab
-    chmod 700 .local/bin/eft-shtab
+    cp -p .local/bin/eft-shtab.prev .local/bin/eft-shtab.new
+    mv .local/bin/eft-shtab.new .local/bin/eft-shtab
     systemctl --user restart eft-shtab || true
   fi
   exit 1
 fi
 
 echo "Health check passed."
-systemctl --user ${shareEnabled ? 'enable --now' : 'disable --now'} eft-share
-${shareEnabled ? 'systemctl --user restart eft-share' : ''}
+${shareEnabled ? `systemctl --user enable eft-share
+if [ -e .config/eft-shtab/restart-share ]; then
+  systemctl --user restart eft-share
+  rm .config/eft-shtab/restart-share
+else
+  systemctl --user start eft-share
+fi` : 'systemctl --user disable --now eft-share'}
 `);
 
 console.log('==> [6/6] Deploy complete.');

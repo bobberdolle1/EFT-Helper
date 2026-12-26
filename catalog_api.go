@@ -94,7 +94,7 @@ func (i *index) conditionalGet(ctx context.Context, path, etag, lastMod string) 
 		cancel()
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", "Shtab/2.1 (private EFT squad tool)")
+	req.Header.Set("User-Agent", userAgent)
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
@@ -140,7 +140,7 @@ func (i *index) catalogData(ctx context.Context, path string, read func(*json.De
 	if err != nil {
 		return "", "", err
 	}
-	req.Header.Set("User-Agent", "Shtab/2.1 (private EFT squad tool)")
+	req.Header.Set("User-Agent", userAgent)
 	res, err := i.client().Do(req)
 	if err != nil {
 		return "", "", err
@@ -158,11 +158,10 @@ func (i *index) catalogData(ctx context.Context, path string, read func(*json.De
 }
 
 type apiSeasonPerk struct {
-	ID               string   `json:"id"`
-	Name             string   `json:"name"`
-	Description      string   `json:"description"`
-	Points           *int     `json:"points"`
-	ExclusiveToPerks []string `json:"exclusiveToPerks"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Points      *int   `json:"points"`
 }
 
 type apiSeason struct {
@@ -196,6 +195,10 @@ func (i *index) fetchSeason(ctx context.Context, force bool) (catalogSeason, []M
 	}
 	if raw.ID == "" || raw.Start <= 0 || (raw.End > 0 && raw.End <= raw.Start) {
 		return catalogSeason{}, nil, errors.New("season metadata mismatch")
+	}
+
+	if raw.ID == season1ID {
+		return catalogSeason{ID: raw.ID, Start: raw.Start, End: raw.End}, nil, nil
 	}
 
 	// Fetch BOTH season_en and season_ru gracefully; never overwrite EN before checking!
@@ -233,7 +236,8 @@ func (i *index) fetchSeason(ctx context.Context, force bool) (catalogSeason, []M
 	i.seasonMod = res.Header.Get("Last-Modified")
 	i.cachedSeason = season
 	i.cachedMods = slices.Clone(mods)
-	i.hasSeasonCache = true
+	// A 304 on the season does not imply the translations were available.
+	i.hasSeasonCache = enErr == nil && ruErr == nil
 	return season, mods, nil
 }
 
@@ -254,169 +258,45 @@ func normPerkSlug(s string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-// parseSeasonModifiers converts live pvp-season/season perks.personal[] + translations
-// into Modifier records aligned with Season 2 canonical slug IDs and flags.
+// Only import translations for modifiers the local planner understands.
 func parseSeasonModifiers(raw []apiSeasonPerk, en, ru map[string]string) []Modifier {
-	byID := make(map[string]Modifier, len(season2Modifiers))
-	byEn := make(map[string]Modifier, len(season2Modifiers))
-	byRu := make(map[string]Modifier, len(season2Modifiers))
+	known := make(map[string]Modifier, len(season2Modifiers)*3)
 	for _, m := range season2Modifiers {
-		byID[m.ID] = m
-		if slug := normPerkSlug(m.NameEn); slug != "" {
-			byEn[slug] = m
-		}
-		if rn := norm(m.Name); rn != "" {
-			byRu[rn] = m
-		}
+		known[m.ID] = m
+		known[normPerkSlug(m.NameEn)] = m
+		known[norm(m.Name)] = m
 	}
-
-	type resolved struct {
-		raw     apiSeasonPerk
-		id      string
-		nameRu  string
-		nameEn  string
-		descRu  string
-		descEn  string
-		matched bool
-		static  Modifier
-	}
-	items := make([]resolved, 0, len(raw))
-	idMap := make(map[string]string, len(raw))
-	seen := make(map[string]bool, len(raw))
-
+	var mods []Modifier
+	seen := make(map[string]bool)
 	for _, p := range raw {
-		if strings.TrimSpace(p.ID) == "" || seen[p.ID] {
-			continue
-		}
-		seen[p.ID] = true
 		nameEn := strings.TrimSpace(en[p.Name])
-		if nameEn == "" && p.Name != "" && p.Name != p.ID+" name" {
+		if nameEn == "" && p.Name != p.ID+" name" {
 			nameEn = strings.TrimSpace(p.Name)
 		}
 		nameRu := strings.TrimSpace(ru[p.Name])
-		descRu := strings.TrimSpace(ru[p.Description])
-		descEn := strings.TrimSpace(en[p.Description])
-
-		var st Modifier
-		matched := false
-		if m, ok := byID[strings.ToLower(p.ID)]; ok {
-			st, matched = m, true
-		} else if slug := normPerkSlug(nameEn); slug != "" {
-			if m, ok := byEn[slug]; ok {
-				st, matched = m, true
-			}
+		m, ok := known[p.ID]
+		if !ok {
+			m, ok = known[normPerkSlug(nameEn)]
 		}
-		if !matched && nameRu != "" {
-			if m, ok := byRu[norm(nameRu)]; ok {
-				st, matched = m, true
-			}
+		if !ok {
+			m, ok = known[norm(nameRu)]
 		}
-
-		canonID := p.ID
-		if matched {
-			canonID = st.ID
-		} else if slug := normPerkSlug(nameEn); slug != "" {
-			canonID = slug
+		if !ok || seen[m.ID] || p.Points == nil || *p.Points != m.Points {
+			continue
 		}
-		idMap[p.ID] = canonID
-		items = append(items, resolved{
-			raw: p, id: canonID, nameRu: nameRu, nameEn: nameEn,
-			descRu: descRu, descEn: descEn, matched: matched, static: st,
-		})
+		seen[m.ID] = true
+		if nameRu != "" {
+			m.Name = nameRu
+		}
+		if nameEn != "" {
+			m.NameEn = nameEn
+		}
+		if text := strings.TrimSpace(ru[p.Description]); text != "" {
+			m.Summary = text
+		}
+		mods = append(mods, m)
 	}
-
-	conflictSets := make(map[string]map[string]bool, len(items))
-	addConflict := func(a, b string) {
-		if a == "" || b == "" || a == b {
-			return
-		}
-		if conflictSets[a] == nil {
-			conflictSets[a] = map[string]bool{}
-		}
-		conflictSets[a][b] = true
-	}
-	for _, it := range items {
-		for _, excl := range it.raw.ExclusiveToPerks {
-			target := excl
-			if mapped, ok := idMap[excl]; ok {
-				target = mapped
-			}
-			addConflict(it.id, target)
-			addConflict(target, it.id)
-		}
-	}
-
-	out := make([]Modifier, 0, len(items))
-	for _, it := range items {
-		name := it.nameRu
-		if name == "" && it.matched {
-			name = it.static.Name
-		}
-		if name == "" {
-			name = it.nameEn
-		}
-		if name == "" {
-			name = it.id
-		}
-		nameEn := it.nameEn
-		if nameEn == "" && it.matched {
-			nameEn = it.static.NameEn
-		}
-		pts := 0
-		if it.raw.Points != nil {
-			pts = *it.raw.Points
-		} else if it.matched {
-			pts = it.static.Points
-		}
-		cat := "season"
-		flag := ""
-		if it.matched {
-			cat = it.static.Category
-			flag = it.static.Flag
-		}
-		summary := it.descRu
-		if summary == "" && it.matched {
-			summary = it.static.Summary
-		}
-		if summary == "" {
-			summary = it.descEn
-		}
-		var conflicts []string
-		for c := range conflictSets[it.id] {
-			conflicts = append(conflicts, c)
-		}
-		slices.Sort(conflicts)
-
-		out = append(out, Modifier{
-			ID:        it.id,
-			Name:      name,
-			NameEn:    nameEn,
-			Points:    pts,
-			Category:  cat,
-			Summary:   summary,
-			Conflicts: conflicts,
-			Flag:      flag,
-		})
-	}
-
-	slices.SortStableFunc(out, func(a, b Modifier) int {
-		// Positive perks (Points < 0) first ordered -1..-8, then drawbacks (Points >= 0) ordered 0..+8.
-		aNeg, bNeg := a.Points < 0, b.Points < 0
-		if aNeg != bNeg {
-			if aNeg {
-				return -1
-			}
-			return 1
-		}
-		if aNeg && a.Points != b.Points {
-			return b.Points - a.Points
-		}
-		if !aNeg && a.Points != b.Points {
-			return a.Points - b.Points
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-	return out
+	return mods
 }
 
 type catalogImport struct {
@@ -567,6 +447,7 @@ func (i *index) fetchCatalog(ctx context.Context, season catalogSeason, liveMods
 		c.s.MapExtracts = nil
 	}
 	c.s.Count = len(c.s.rows)
+	c.s.indexTasks()
 	return c.s, nil
 }
 
@@ -629,6 +510,7 @@ type catalogItem struct {
 	Link           string   `json:"link"`
 	WikiLink       string   `json:"wikiLink"`
 	Updated        string   `json:"updated"`
+	LastScan       string   `json:"lastScan"`
 	Width          int      `json:"width"`
 	Height         int      `json:"height"`
 	BasePrice      int      `json:"basePrice"`
@@ -646,20 +528,8 @@ type catalogItem struct {
 }
 
 func isCultistEligible(it *catalogItem) bool {
-	if it.BasePrice <= 0 {
-		return false
-	}
-	for _, t := range it.Types {
-		switch t {
-		case "disabled", "unLootable", "ammo", "ammoBox", "preset", "noFlea":
-			// Note: "noFlea" items CAN be sacrificed in Cultist Circle (e.g. G28/armors/cases),
-			// only exclude disabled/unLootable/ammo/ammoBox/preset.
-			if t != "noFlea" {
-				return false
-			}
-		}
-	}
-	return true
+	return it.BasePrice > 0 && (slices.Contains(it.Types, "barter") || slices.Contains(it.Types, "provisions")) &&
+		!slices.Contains(it.Types, "disabled") && !slices.Contains(it.Types, "unLootable") && !slices.Contains(it.Types, "noFlea")
 }
 
 func (it *catalogItem) stats() string {
@@ -757,16 +627,13 @@ func (c *catalogImport) items(pre *http.Response) error {
 		}
 
 		updated, parseErr := time.Parse(time.RFC3339, it.Updated)
-		if parseErr != nil && c.s.Season.ID == "" {
-			updated = c.s.Fetched
-			parseErr = nil
-		}
 		if parseErr == nil && (c.s.Season.Start == 0 || updated.UnixMilli() >= c.s.Season.Start) {
 			for _, o := range it.BuyFromTrader {
 				if o.Price <= 0 || (o.Currency != "RUB" && o.Currency != "EUR" && o.Currency != "USD") {
 					continue
 				}
-				if c.s.Season.ID != "" && o.Trader == "5935c25fb3acc3127c3d8cd9" && o.Currency != "EUR" {
+				// BSG announced Peacekeeper's switch to euros in all modes.
+				if o.Trader == "5935c25fb3acc3127c3d8cd9" && o.Currency != "EUR" {
 					continue
 				}
 				vendor := c.trader(o.Trader, o.MinTraderLevel, o.TaskUnlock)
@@ -779,16 +646,17 @@ func (c *catalogImport) items(pre *http.Response) error {
 				r.Prices += fmt.Sprintf("%s — %d %s", vendor, o.Price, o.Currency)
 				r.Updated = updated.Unix()
 			}
-			// Parse Flea market prices when present, non-zero, and item is flea-eligible.
-			if !slices.Contains(it.Types, "noFlea") && (it.LastLowPrice > 0 || it.Avg24hPrice > 0) {
+		}
+		// updated is the item dump timestamp. lastScan can still belong to
+		// the previous season even when every item was updated today.
+		if !slices.Contains(it.Types, "noFlea") && (it.LastLowPrice > 0 || it.Avg24hPrice > 0) {
+			scanned, err := time.Parse(time.RFC3339, it.LastScan)
+			if err == nil && scanned.UnixMilli() >= c.s.Season.Start {
+				r.FleaScanned = scanned.Unix()
 				r.FleaLow = it.LastLowPrice
-				r.FleaAvg = it.Avg24hPrice
-				if c.s.Season.ID != "" {
-					r.FleaCurrency = "EUR"
-				} else {
-					r.FleaCurrency = "RUB"
+				if c.s.Season.ID == "" || scanned.Add(-24*time.Hour).UnixMilli() >= c.s.Season.Start {
+					r.FleaAvg = it.Avg24hPrice
 				}
-				r.Updated = updated.Unix()
 			}
 		}
 
@@ -797,24 +665,39 @@ func (c *catalogImport) items(pre *http.Response) error {
 		return nil
 	}
 
+	var market struct{ Enabled *bool }
+	readData := func(d *json.Decoder) error {
+		var skip json.RawMessage
+		return catalogEach(d, func(key string, d *json.Decoder) error {
+			switch key {
+			case "items":
+				return catalogEach(d, read)
+			case "fleaMarket":
+				return d.Decode(&market)
+			default:
+				return d.Decode(&skip)
+			}
+		})
+	}
 	var etag, lastMod string
 	if pre != nil {
 		etag = pre.Header.Get("ETag")
 		lastMod = pre.Header.Get("Last-Modified")
-		err = decodeCatalogStream(c.mode+"/items", pre.Body, func(d *json.Decoder) error {
-			return catalogField(d, "items", func(d *json.Decoder) error { return catalogEach(d, read) })
-		})
+		err = decodeCatalogStream(c.mode+"/items", pre.Body, readData)
 		pre.Body.Close()
 	} else {
-		etag, lastMod, err = c.data("items", func(d *json.Decoder) error {
-			return catalogField(d, "items", func(d *json.Decoder) error { return catalogEach(d, read) })
-		})
+		etag, lastMod, err = c.data("items", readData)
 	}
 	if err != nil {
 		return err
 	}
 	if len(c.itemIndex) == 0 {
 		return errors.New("empty item index")
+	}
+	if market.Enabled != nil && !*market.Enabled {
+		for n := range c.s.rows {
+			c.s.rows[n].FleaLow, c.s.rows[n].FleaAvg, c.s.rows[n].FleaScanned = 0, 0, 0
+		}
 	}
 	c.s.ItemsETag = etag
 	c.s.ItemsMod = lastMod
@@ -826,9 +709,8 @@ type apiMapExtract struct {
 	Name     string `json:"name"`
 	Faction  string `json:"faction"`
 	Position *struct {
-		X float64 `json:"x"`
-		Y float64 `json:"y"`
-		Z float64 `json:"z"`
+		X *float64 `json:"x"`
+		Z *float64 `json:"z"`
 	} `json:"position"`
 }
 
@@ -872,12 +754,17 @@ func (c *catalogImport) maps() {
 			id = m.ID
 		}
 		slug := normalizeCatalogMap(id, m.NormalizedName, m.NameID, m.ScenePath, ru[m.Name], en[m.Name])
-		if slug == "" || id == "" {
+		if slug == "" || id == "" || (m.ID != "" && m.ID != id) {
 			return nil
 		}
 		c.s.MapIDs[id] = slug
 		bounds, hasBounds := boundsBySlug[slug]
-		if !hasBounds || len(m.Extracts) == 0 {
+		// A tutorial or event instance can use the same overview but a
+		// different coordinate system. Never project it onto the main map.
+		if (locationIDs[id] != slug && slug != "end-of-the-line") || strings.Contains(m.NormalizedName, "tutorial") || strings.EqualFold(m.NameID, "Sandbox_start") {
+			return nil
+		}
+		if len(m.Extracts) == 0 {
 			return nil
 		}
 		if seenExtracts[slug] == nil {
@@ -892,21 +779,21 @@ func (c *catalogImport) maps() {
 			if exName == "" {
 				exName = strings.TrimSpace(en[ex.Name])
 			}
-			if exName == "" {
-				exName = strings.TrimSpace(ex.Name)
-			}
 			nk := norm(exName)
 			if exName == "" || nk == "" || seenExtracts[slug][nk] {
 				continue
 			}
 			entry := catalogMapExtract{Name: exName, Kind: inferExtractKind(exName)}
-			if ex.Position != nil && validFloat(ex.Position.X) && validFloat(ex.Position.Z) {
-				if mx, my, ok := worldToMapPercent(ex.Position.X, ex.Position.Z, bounds); ok {
-					entry.X = mx
-					entry.Y = my
-					entry.HasPos = true
-					entry.Side = inferExtractSide(mx, my)
+			if hasBounds {
+				if ex.Position == nil || ex.Position.X == nil || ex.Position.Z == nil {
+					continue
 				}
+				mx, my, ok := worldToMapPercent(*ex.Position.X, *ex.Position.Z, bounds)
+				if !ok {
+					continue
+				}
+				entry.X, entry.Y, entry.HasPos = mx, my, true
+				entry.Side = inferExtractSide(mx, my)
 			}
 			seenExtracts[slug][nk] = true
 			c.s.MapExtracts[slug] = append(c.s.MapExtracts[slug], entry)
@@ -918,6 +805,7 @@ func (c *catalogImport) maps() {
 		return catalogField(d, "maps", func(d *json.Decoder) error { return catalogEach(d, read) })
 	})
 	if err != nil {
+		c.s.MapIDs, c.s.MapExtracts = nil, nil
 		log.Printf("catalog: live maps metadata skipped (%v)", err)
 		return
 	}
@@ -963,6 +851,7 @@ type apiTask struct {
 	WikiLink         string `json:"wikiLink"`
 	Map              string `json:"map"`
 	MinPlayerLevel   int    `json:"minPlayerLevel"`
+	FactionName      string `json:"factionName"`
 	TaskRequirements []struct {
 		Task   string   `json:"task"`
 		Status []string `json:"status"`
@@ -972,16 +861,22 @@ type apiTask struct {
 		Keys []string `json:"keys"`
 	} `json:"neededKeys"`
 	Objectives []struct {
-		ID           string     `json:"id"`
-		Description  string     `json:"description"`
-		Type         string     `json:"type"`
-		Optional     bool       `json:"optional"`
-		FoundInRaid  bool       `json:"foundInRaid"`
-		Count        int        `json:"count"`
-		Items        []string   `json:"items"`
-		Maps         []string   `json:"maps"`
-		RequiredKeys [][]string `json:"requiredKeys"`
-		Zones        []struct {
+		Description      string     `json:"description"`
+		Type             string     `json:"type"`
+		Optional         bool       `json:"optional"`
+		FoundInRaid      bool       `json:"foundInRaid"`
+		Count            int        `json:"count"`
+		Items            []string   `json:"items"`
+		Maps             []string   `json:"maps"`
+		RequiredKeys     [][]string `json:"requiredKeys"`
+		MarkerItem       string     `json:"markerItem"`
+		ContainsAll      []string   `json:"containsAll"`
+		ContainsCategory []string   `json:"containsCategory"`
+		BuildAttributes  map[string]struct {
+			Value         float64
+			CompareMethod string
+		} `json:"buildAttributes"`
+		Zones []struct {
 			Map string `json:"map"`
 		} `json:"zones"`
 	} `json:"objectives"`
@@ -990,7 +885,11 @@ type apiTask struct {
 func (c *catalogImport) tasks(pre *http.Response) error {
 	seen := make(map[string]bool)
 	taskRowIdx := make(map[string]int, 512)
-	taskPrereqIDs := make(map[string][]string, 512)
+	type requirement struct {
+		task   string
+		status []string
+	}
+	taskPrereqIDs := make(map[string][]requirement, 512)
 	taskTitles := make(map[string]string, 512)
 
 	read := func(id string, d *json.Decoder) error {
@@ -1042,7 +941,10 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 				return
 			}
 			if mapID != "" && mapID != m {
-				ambiguous = true
+				current := resolveSnapshotMap(c.s, mapID)
+				if current == "" || current != resolveSnapshotMap(c.s, m) {
+					ambiguous = true
+				}
 			}
 			mapID = m
 		}
@@ -1054,6 +956,9 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 		}
 		if trader != "" {
 			text += " · " + trader
+		}
+		if q.FactionName == "BEAR" || q.FactionName == "USEC" {
+			text += " · " + q.FactionName
 		}
 		if q.MinPlayerLevel > 0 {
 			text += fmt.Sprintf(" · ур. %d", q.MinPlayerLevel)
@@ -1080,34 +985,41 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 			}
 		}
 
-		// Collect deduplicated item needs (including multi-item objectives!).
+		// Finding and handing over the same object is one need. Separate
+		// consumptions (e.g. placing four markers) do add up.
 		var needs []GuideNeed
-		addNeed := func(gn GuideNeed) {
+		type totals struct {
+			items                 []string
+			find, spend, firSpend int
+		}
+		var counts []totals
+		addNeed := func(gn GuideNeed, items []string, find bool) {
 			gn.Item = truncateRunes(gn.Item, 64)
 			if gn.Item == "" || norm(gn.Item) == "" || gn.Count <= 0 {
 				return
 			}
-			for idx := range needs {
-				cur := &needs[idx]
-				same := (gn.ItemID != "" && cur.ItemID != "" && cur.ItemID == gn.ItemID) ||
-					norm(cur.Item) == norm(gn.Item)
-				if same {
-					if gn.Count > cur.Count {
-						cur.Count = gn.Count
-					}
-					if gn.FIR {
-						cur.FIR = true
-					}
-					if cur.ItemID == "" && gn.ItemID != "" {
-						cur.ItemID = gn.ItemID
-					}
-					return
+			idx := slices.IndexFunc(counts, func(cur totals) bool { return slices.Equal(cur.items, items) })
+			if idx < 0 {
+				idx = len(needs)
+				needs = append(needs, gn)
+				counts = append(counts, totals{items: items})
+			}
+			if find {
+				counts[idx].find += gn.Count
+			} else {
+				counts[idx].spend += gn.Count
+				if gn.FIR {
+					counts[idx].firSpend += gn.Count
 				}
 			}
-			needs = append(needs, gn)
+			needs[idx].Count = max(counts[idx].find, counts[idx].spend)
+			needs[idx].FIR = needs[idx].FIR || gn.FIR
 		}
 
 		for _, o := range q.Objectives {
+			if o.Optional {
+				continue
+			}
 			if q.Map == "" {
 				for _, m := range o.Maps {
 					addMap(m)
@@ -1121,16 +1033,34 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 					addKeyID(keyID)
 				}
 			}
-			if o.Optional {
-				continue
-			}
 
 			line := c.quests[o.Description]
 			if line == "" {
 				line = c.questsEn[o.Description]
 			}
-			// Extract needs for giveItem / findItem (both single-item and multi-item!).
-			if (o.Type == "giveItem" || o.Type == "findItem") && len(o.Items) > 0 {
+			if o.Type == "buildWeapon" {
+				for _, ids := range [][]string{o.ContainsAll, o.ContainsCategory} {
+					for _, part := range ids {
+						if title := c.itemTitle(part); title != "" {
+							line += " · " + title
+						}
+					}
+				}
+				for _, field := range []struct{ key, label string }{
+					{"durability", "прочность"}, {"ergonomics", "эргономика"}, {"recoil", "отдача"},
+					{"magazineCapacity", "магазин"}, {"width", "ширина"}, {"height", "высота"},
+					{"weight", "вес"}, {"accuracy", "точность"}, {"effectiveDistance", "дальность"},
+					{"muzzleVelocity", "скорость пули"},
+				} {
+					if attr := o.BuildAttributes[field.key]; attr.Value > 0 {
+						line += fmt.Sprintf(" · %s %s %g", field.label, attr.CompareMethod, attr.Value)
+					}
+				}
+			}
+			if o.Type == "mark" && o.MarkerItem != "" {
+				addNeed(GuideNeed{Item: c.itemTitle(o.MarkerItem), ItemID: o.MarkerItem, Count: max(1, o.Count)}, []string{o.MarkerItem}, false)
+			}
+			if (o.Type == "giveItem" || o.Type == "findItem" || o.Type == "plantItem") && len(o.Items) > 0 {
 				cnt := o.Count
 				if cnt <= 0 {
 					cnt = 1
@@ -1139,7 +1069,7 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 					itemID := o.Items[0]
 					title := c.itemTitle(itemID)
 					if title != "" {
-						addNeed(GuideNeed{Item: title, ItemID: itemID, Count: cnt, FIR: o.FoundInRaid})
+						addNeed(GuideNeed{Item: title, ItemID: itemID, Count: cnt, FIR: o.FoundInRaid}, o.Items, o.Type == "findItem")
 					}
 					if o.Type == "giveItem" {
 						if n, ok := c.itemIndex[itemID]; ok {
@@ -1154,29 +1084,17 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 						line = title
 					}
 				} else {
+					// Prefer the actual category for large alternative sets
+					// (First in Line accepts over 50 medical items).
+					label := line
 					var titles []string
 					for _, itemID := range o.Items {
-						if t := c.itemTitle(itemID); t != "" && !slices.Contains(titles, t) {
-							titles = append(titles, t)
-						}
-					}
-					var label string
-					switch {
-					case len(titles) == 0:
-						label = line
-					case len(titles) <= 2:
-						label = strings.Join(titles, " / ")
-					default:
-						label = fmt.Sprintf("%s / %s (+%d вар.)", titles[0], titles[1], len(titles)-2)
-					}
-					if label != "" {
-						addNeed(GuideNeed{Item: label, Count: cnt, FIR: o.FoundInRaid})
-					}
-					if o.Type == "giveItem" {
-						for idx, itemID := range o.Items {
-							if idx >= 4 {
-								break
+						if len(titles) < 2 {
+							if t := c.itemTitle(itemID); t != "" && !slices.Contains(titles, t) {
+								titles = append(titles, t)
 							}
+						}
+						if o.Type == "giveItem" {
 							if n, ok := c.itemIndex[itemID]; ok {
 								item := &c.s.rows[n]
 								item.Text += fmt.Sprintf("\nСдать (вариант): «%s» ×%d", name, cnt)
@@ -1186,7 +1104,11 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 							}
 						}
 					}
-					if line == "" && label != "" {
+					if (len(o.Items) == 2 || label == "") && len(titles) > 0 {
+						label = strings.Join(titles, " / ")
+					}
+					addNeed(GuideNeed{Item: label, Count: cnt, FIR: o.FoundInRaid}, o.Items, o.Type == "findItem")
+					if line == "" {
 						line = label
 					}
 				}
@@ -1209,14 +1131,28 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 			mapID = ""
 		}
 
+		// Some quests require FIR copies to hand in and a separate,
+		// unrestricted copy to plant. Keep their counters independent.
+		for n, total := range counts {
+			if total.firSpend > 0 && total.firSpend < total.spend && total.find <= total.firSpend {
+				needs[n].Count = total.firSpend
+				needs = append(needs, GuideNeed{
+					Item:  truncateRunes("Для закладки: "+needs[n].Item, 64),
+					Count: total.spend - total.firSpend,
+				})
+			}
+		}
+
+		// The shopping list supports at most 99 units. Do not silently
+		// turn a payment of a million roubles into a request for 99.
+		needs = slices.DeleteFunc(needs, func(n GuideNeed) bool { return n.Count > 99 })
+
 		// Record task prerequisite IDs for pass 2 (both Prerequisites and inverse Unlocks).
 		for _, req := range q.TaskRequirements {
 			if req.Task == "" || req.Task == id {
 				continue
 			}
-			if !slices.Contains(taskPrereqIDs[id], req.Task) {
-				taskPrereqIDs[id] = append(taskPrereqIDs[id], req.Task)
-			}
+			taskPrereqIDs[id] = append(taskPrereqIDs[id], requirement{req.Task, req.Status})
 		}
 
 		slices.Sort(keys)
@@ -1260,7 +1196,8 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 	unlocksByID := make(map[string][]string, len(taskRowIdx))
 	for id, prereqs := range taskPrereqIDs {
 		row := &c.s.rows[taskRowIdx[id]]
-		for _, pid := range prereqs {
+		for _, req := range prereqs {
+			pid := req.task
 			ptitle := taskTitles[pid]
 			if ptitle == "" {
 				ptitle = c.quests[pid+" name"]
@@ -1271,10 +1208,25 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 			if ptitle == "" {
 				ptitle = pid
 			}
+			if len(req.status) > 0 && !(len(req.status) == 1 && req.status[0] == "complete") {
+				var statuses []string
+				for _, status := range req.status {
+					switch status {
+					case "active":
+						status = "в работе"
+					case "complete":
+						status = "выполнено"
+					case "failed":
+						status = "провалено"
+					}
+					statuses = append(statuses, status)
+				}
+				ptitle += " (" + strings.Join(statuses, " или ") + ")"
+			}
 			if !slices.Contains(row.Prerequisites, ptitle) {
 				row.Prerequisites = append(row.Prerequisites, ptitle)
 			}
-			if _, ok := taskRowIdx[pid]; ok {
+			if _, ok := taskRowIdx[pid]; ok && (len(req.status) == 0 || slices.Contains(req.status, "complete")) {
 				if title := taskTitles[id]; title != "" && !slices.Contains(unlocksByID[pid], title) {
 					unlocksByID[pid] = append(unlocksByID[pid], title)
 				}

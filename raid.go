@@ -101,6 +101,32 @@ func (s *State) buildMapExits(loc *Location) []Exit {
 	return exits
 }
 
+// Refresh catalog data without reopening other exits or carrying confirmations
+// over to a removed exit or a different set of extraction requirements.
+func (s *State) syncMapExits(loc *Location) {
+	if loc.ID == "end-of-the-line" {
+		s.Positions = nil
+	}
+	exits := s.buildMapExits(loc)
+	for i := range exits {
+		e := &exits[i]
+		name := norm(e.Name)
+		if j := slices.IndexFunc(s.Raid.Exits, func(old Exit) bool { return norm(old.Name) == name }); j >= 0 {
+			e.Closed = s.Raid.Exits[j].Closed
+		}
+	}
+	for i := range s.Players {
+		p := &s.Players[i]
+		p.Exits = slices.DeleteFunc(p.Exits, func(name string) bool {
+			j := slices.IndexFunc(s.Raid.Exits, func(old Exit) bool { return old.Name == name })
+			return j < 0 || !slices.ContainsFunc(exits, func(e Exit) bool {
+				return e.Name == name && e.Kind == s.Raid.Exits[j].Kind && !e.Closed
+			})
+		})
+	}
+	s.Raid.Exits = exits
+}
+
 func (s *State) upsertExitOverride(mapID string, ov ExitOverride) {
 	if s.ExitOverrides == nil {
 		s.ExitOverrides = map[string][]ExitOverride{}
@@ -145,13 +171,11 @@ func (s *State) setMap(loc *Location) {
 	}
 }
 
-// strictRevision returns true for destructive/global or non-idempotent delta
-// actions (next, map, settle, settle_all) so double-clicks across devices never
-// double-subtract loot or reset a new raid, while non-conflicting player actions
-// (confirm, join, status, pin, need, task, key) succeed concurrently!
+// Global resets require the latest squad card; deltas only require the
+// caller's latest revision so a teammate's click doesn't block them.
 func strictRevision(kind string) bool {
 	switch kind {
-	case "next", "map", "settle", "settle_all":
+	case "next", "map", "settle", "settle_all", "toggle_key", "undo":
 		return true
 	}
 	return false
@@ -251,7 +275,8 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 	case "goal":
 		p.Goal = v
 	case "keys":
-		p.KeyList = splitKeyString(v)
+		p.Keys = ""
+		p.KeyList = splitKeyString(a.Value)
 		syncPlayerKeys(p)
 	case "add_key", "remove_key", "toggle_key":
 		if !valid(v, 64) || norm(v) == "" {
@@ -281,7 +306,8 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 				p.KeyList = append(p.KeyList, v)
 			}
 		}
-		syncPlayerKeys(p)
+		// The structured list is authoritative, even after deleting the last key.
+		p.Keys = strings.Join(p.KeyList, ", ")
 	case "task", "done":
 		g := c.guide(v)
 		if g == nil || g.Kind != "quest" {
@@ -508,7 +534,7 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 		}
 		if mapID == r.Map {
 			if loc := c.location(r.Map); loc != nil {
-				r.Exits = s.buildMapExits(loc)
+				s.syncMapExits(loc)
 			}
 		}
 	case "confirm_preset":
@@ -573,6 +599,9 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 		r.Pins = slices.Delete(r.Pins, i, i+1)
 	default:
 		return errors.New("Неизвестное действие")
+	}
+	if !p.Joined || p.Status != "alive" {
+		delete(s.Positions, p.ID)
 	}
 	return nil
 }

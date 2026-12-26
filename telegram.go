@@ -155,11 +155,7 @@ func (b *tgBot) discoverMe(ctx context.Context) {
 
 func (b *tgBot) modifiers() []Modifier {
 	if srv, ok := b.h.(*server); ok && srv.idx != nil {
-		if p, ok := any(srv.idx).(ModifiersProvider); ok {
-			if live := p.SeasonModifiers(); len(live) > 0 {
-				return live
-			}
-		}
+		return srv.idx.SeasonModifiers()
 	}
 	return season2Modifiers
 }
@@ -379,7 +375,7 @@ func (b *tgBot) menu(ctx context.Context) {
 		{"command": "status", "description": "Статус серверов BSG и базы"},
 		{"command": "search", "description": "Поиск по предметам и гайдам"},
 		{"command": "ask", "description": "Задать вопрос помощнику"},
-		{"command": "radio", "description": "Токен для eft-radio.exe"},
+		{"command": "radio", "description": "Выпустить токен радио (заменит прежний)"},
 		{"command": "squad", "description": "Состав отряда и AFK-контроль"},
 		{"command": "help", "description": "Все команды и админка"},
 	}

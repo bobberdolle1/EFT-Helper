@@ -246,7 +246,7 @@ func TestScreenshotNameAndQuaternionToYaw(t *testing.T) {
 	}
 
 	// 2D projection sanity check on Ground Zero (rotation=180, bounds [[249,-124],[-99,364]])
-	// Ground floor on GZ is y=21..27
+	// Sample within the ground level on GZ.
 	mx, my, adjYaw, floor, ok := projectWorldToMapPercent("ground-zero", 75, 23, 120, 90)
 	if !ok {
 		t.Fatal("expected ground-zero projection to succeed")
@@ -262,7 +262,7 @@ func TestScreenshotNameAndQuaternionToYaw(t *testing.T) {
 		t.Fatalf("expected floor '1 этаж' for y=23 on ground-zero, got %q", floor)
 	}
 
-	// Verify 90-degree rotated map (Factory): addRot = 90 + 180 = 270
+	// Factory: world +Z points left on the image.
 	_, _, facYaw, facFloor, ok := projectWorldToMapPercent("factory", 0, 4.0, 0, 0)
 	if !ok {
 		t.Fatal("expected factory projection to succeed")
@@ -272,6 +272,129 @@ func TestScreenshotNameAndQuaternionToYaw(t *testing.T) {
 	}
 	if facFloor != "2 этаж" {
 		t.Fatalf("expected factory floor '2 этаж' for y=4.0, got %q", facFloor)
+	}
+}
+
+func TestRadioTiltedHeadingAndProjection(t *testing.T) {
+	// Heading 45°, pitch 60°: q = rotationY(45°) * rotationX(60°).
+	sy, cy := math.Sincos(math.Pi / 8)
+	sx, cx := math.Sincos(math.Pi / 6)
+	if got := quaternionToYawDegrees(cy*sx, sy*cx, -sy*sx, cy*cx); got != 45 {
+		t.Errorf("tilting the camera changed yaw: %.1f", got)
+	}
+	for _, tc := range []struct {
+		slug      string
+		x, z      float64
+		u, v, yaw float64
+	}{
+		{"customs", 430.5, 101, 25, 75, 180},
+		{"factory", 41.375, -31.525, 75, 25, 270},
+		{"labs", -235.25, -264, 75, 25, 90},
+	} {
+		u, v, yaw, _, ok := projectWorldToMapPercent(tc.slug, tc.x, 0, tc.z, 0)
+		if !ok || u != tc.u || v != tc.v || yaw != tc.yaw {
+			t.Errorf("%s: got %.2f/%.2f yaw %.1f ok=%t", tc.slug, u, v, yaw, ok)
+		}
+	}
+	if _, _, _, floor, ok := projectWorldToMapPercent("end-of-the-line", 0, 0, 0, 0); ok || floor != "" {
+		t.Fatal("uncalibrated map yielded a projected position")
+	}
+	if _, _, _, _, ok := projectWorldToMapPercent("customs", 2000, 0, 0, 0); ok {
+		t.Fatal("out-of-bounds shot was mapped to an edge")
+	}
+}
+
+func TestRadioRejectsChatAndStaleRaidEvents(t *testing.T) {
+	p := newEFTLogParser(nil)
+	now := time.Now()
+	app := "application.log"
+	notif := "notifications.log"
+	p.ParseLine(app, "application|scene preset path:maps/bigmap.bundle", now)
+	for _, line := range []string{
+		`Got notification | ChatMessageReceived {"message":{"type":1,"text":"TaskFailed 5936d90786f7742b1420ba5b"}}`,
+		`Got notification | ChatMessageReceived {"message":{"type":1,"templateId":"5936d90786f7742b1420ba5b success"}}`,
+		`Got notification | GroupRaidSettings {"location":"woods"}`,
+	} {
+		if got := p.ParseLine(notif, line, now); len(got) != 0 {
+			t.Errorf("unrelated notification changed user state: %+v", got)
+		}
+	}
+	for _, line := range []string{"Matching completed", "GamePrepared", "Network game matching cancelled", "GameStarted"} {
+		if got := p.ParseLine(app, line, now); len(got) != 0 {
+			t.Errorf("premature raid events: %+v", got)
+		}
+	}
+	if p.CurrentMap() != "" {
+		t.Fatal("cancelled map retained for GPS")
+	}
+	p.ParseLine(app, `application|Location: Woods`, now)
+	p.ParseLine(app, `application|GameStarted`, now)
+	p.ParseLine(notif, `Got notification | UserMatchOver {"location":"bigmap"}`, now)
+	if p.CurrentMap() != "woods" {
+		t.Fatal("delayed end of a different raid cleared the current map")
+	}
+	p.ParseLine(app, `application|[Transit] Locations: woods -> future_map`, now)
+	if p.CurrentMap() != "" {
+		t.Fatal("unknown transit destination inherited previous map")
+	}
+}
+
+func TestRadioTerminalNotificationAndQuestRestart(t *testing.T) {
+	now := time.Now()
+	p := newEFTLogParser(nil)
+	p.ParseLine("application.log", "Location: bigmap", now)
+	p.ParseLine("application.log", "GameStarted", now)
+	p.ParseLine("notifications.log", "Got notification | UserMatchOver", now)
+	events := p.flushMatchOver(now.Add(2 * time.Second))
+	if len(events) != 1 || events[0].Outcome != "" || p.CurrentMap() != "" {
+		t.Fatalf("header-only raid end: %+v", events)
+	}
+	events = p.ParseLine("application.log", "LocalRaidEnded exitStatus: Killed", now.Add(3*time.Second))
+	if len(events) != 1 || events[0].Outcome != "dead" || events[0].Map != "customs" {
+		t.Fatalf("delayed status lost: %+v", events)
+	}
+	for _, kind := range []string{"TaskStarted", "TaskFailed", "TaskStarted"} {
+		line := kind + " 5936d90786f7742b1420ba5b"
+		if got := p.ParseLine("notifications.log", line, now); len(got) != 1 {
+			t.Fatalf("missed quest transition %s: %+v", kind, got)
+		}
+		if got := p.ParseLine("notifications.log", line, now); len(got) != 0 {
+			t.Fatalf("duplicate quest transition: %+v", got)
+		}
+	}
+}
+
+func TestRadioRejectsRedirectsAndInvalidAcknowledgements(t *testing.T) {
+	var followed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/radio/event":
+			http.Redirect(w, r, "/login", http.StatusTemporaryRedirect)
+		case "/bad/api/radio/event":
+			io.WriteString(w, `{"ok":false,"message":"private response"}`)
+		default:
+			followed.Store(true)
+			io.WriteString(w, `{"ok":true}`)
+		}
+	}))
+	defer srv.Close()
+	fallback := &recordingTransport{}
+	for _, base := range []string{srv.URL, srv.URL + "/bad"} {
+		d := dualRadioTransport{primary: newHTTPRadioClient(base, "private", nil), fallback: fallback}
+		err := d.Send(t.Context(), radioEventMsg{Type: "heartbeat"})
+		if err == nil || strings.Contains(err.Error(), "private") {
+			t.Fatalf("invalid or sensitive error: %v", err)
+		}
+	}
+	if followed.Load() || len(fallback.snapshot()) > 0 {
+		t.Fatal("redirect or rejection forwarded a private event elsewhere")
+	}
+	ssh := newSSHRadioTransport("admin", nil)
+	ssh.execRunner = func(context.Context, string, []string, []byte) ([]byte, error) {
+		return []byte("not a JSON acknowledgement"), nil
+	}
+	if err := ssh.Send(t.Context(), radioEventMsg{Type: "heartbeat"}); err == nil {
+		t.Fatal("missing relay acknowledgement reported as success")
 	}
 }
 
@@ -346,10 +469,11 @@ func TestHTTPRadioClientRetryBackoffAndWireFormat(t *testing.T) {
 }
 
 func TestSSHRadioTransportAndDualFallback(t *testing.T) {
+	t.Setenv("EFT_REMOTE_BIN", ".local/bin/eft-shtab")
 	var seenStdin string
 	var seenArgs []string
 
-	sshT := newSSHRadioTransport("bobpc@192.168.0.236", nil)
+	sshT := newSSHRadioTransport("player@192.168.1.20", nil)
 	sshT.execRunner = func(ctx context.Context, name string, args []string, stdin []byte) ([]byte, error) {
 		seenArgs = args
 		seenStdin = string(stdin)
@@ -444,7 +568,7 @@ func TestFileTailerRotationAndSessionSwitching(t *testing.T) {
 	if err := os.MkdirAll(sess2, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	futureTime := time.Now().Add(5 * time.Second)
+	futureTime := time.Date(2026, 12, 26, 10, 0, 5, 0, time.UTC)
 	app2 := filepath.Join(sess2, "2026.12.26_13-00-00_application_000.log")
 	if err := os.WriteFile(app2, []byte("2026-12-26 13:00:05.000 +03:00|1.4.0.0|Info|application|Location: EndOfTheLine\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -456,7 +580,11 @@ func TestFileTailerRotationAndSessionSwitching(t *testing.T) {
 		t.Fatalf("expected watcher to switch to new session folder and read from byte 0, got %+v", evts)
 	}
 
-	// Verify --backfill replays recent sessions but skips stale ones.
+	evts = w.Poll(now.Add(11 * time.Second))
+	if len(evts) != 0 {
+		t.Fatalf("idle poll replayed session: %+v", evts)
+	}
+	// A recently touched directory is not evidence that the raid is recent.
 	parserBF := newEFTLogParser(nil)
 	wBF := newEFTLogWatcher(logsDir, true, 30*time.Minute, 50*time.Millisecond, parserBF, nil)
 	evts = wBF.Poll(futureTime.Add(time.Minute))
@@ -469,6 +597,55 @@ func TestFileTailerRotationAndSessionSwitching(t *testing.T) {
 	evts = wStale.Poll(futureTime.Add(2 * time.Hour))
 	if len(evts) != 0 {
 		t.Fatalf("expected --backfill to skip stale session, got %+v", evts)
+	}
+}
+
+func TestRadioFirstLaunchWithMissingDirectories(t *testing.T) {
+	root := t.TempDir()
+	logs, shots := filepath.Join(root, "Игра", "Logs"), filepath.Join(root, "Мои документы", "Screenshots")
+	now := time.Now().Add(-time.Second)
+	var diagnostic bytes.Buffer
+	logger := newRadioLogger("", 0)
+	logger.mirror = &diagnostic
+	p := newEFTLogParser(logger.Printf)
+	w := newEFTLogWatcher(logs, false, 0, 0, p, logger.Printf)
+	s := newEFTScreenshotWatcher(shots, true, 0, p.CurrentMap, logger.Printf)
+	w.Poll(now)
+	s.Poll(now)
+	session := filepath.Join(logs, "log_2026.12.26_13-00-00")
+	for _, dir := range []string{session, shots} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := "\ufeffapplication|scene preset path:maps/shopping_mall.bundle\r\napplication|GameStarted\r\n"
+	if err := os.WriteFile(filepath.Join(session, "application.log"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := w.Poll(now.Add(time.Second))
+	if len(got) != 2 || got[0].Map != "interchange" || got[1].Type != "raid_start" {
+		t.Fatalf("first lines after startup lost: %+v", got)
+	}
+	shot := filepath.Join(shots, "2026-12-26[13-05]_10.00, 29.00, 20.00_0, 0, 0, 1_8.60 (0).PNG")
+	if err := os.WriteFile(shot, []byte("png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = s.Poll(now.Add(2 * time.Second))
+	if len(got) != 1 || got[0].Map != "interchange" || got[0].Floor != "1 этаж" {
+		t.Fatalf("first screenshot lost or misplaced: %+v", got)
+	}
+	p.ParseLine("application.log", "Location: EndOfTheLine", now)
+	if err := os.WriteFile(shot, []byte("png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got = s.Poll(now.Add(5 * time.Second)); len(got) != 0 || !strings.Contains(diagnostic.String(), "нет калибровки") {
+		t.Fatalf("uncalibrated shot not skipped with warning: %+v, %s", got, diagnostic.String())
+	}
+	if _, err := os.Stat(shot); err != nil {
+		t.Fatalf("unprocessed screenshot was deleted: %v", err)
+	}
+	if strings.Contains(diagnostic.String(), filepath.Base(shot)) {
+		t.Fatal("screenshot coordinates leaked into diagnostic log")
 	}
 }
 
@@ -591,8 +768,15 @@ func TestRunRadioCompanionEndToEnd(t *testing.T) {
 		done <- runRadioCompanionWithTransport(ctx, cfg, rec, logger)
 	}()
 
-	// Wait for initial heartbeat and watcher seed.
-	time.Sleep(80 * time.Millisecond)
+	defer cancel()
+	// The first heartbeat is queued after both watcher baselines are taken.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(rec.snapshot()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no initial heartbeat")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// Append map load (real BSG scenePath maps/shopping_mall.bundle!) + raid start to log file.
 	f, err := os.OpenFile(appLog, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -603,24 +787,8 @@ func TestRunRadioCompanionEndToEnd(t *testing.T) {
 	_, _ = f.WriteString("2026-12-26 15:02:00.000 +03:00|1.4.0.0|Info|application|GameStarted\n")
 	_ = f.Close()
 
-	// Wait briefly for log watcher to register currentMap = interchange before dropping screenshot.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		found := false
-		for _, ev := range rec.snapshot() {
-			if ev.Type == "raid_start" && ev.Map == "interchange" {
-				found = true
-				break
-			}
-		}
-		if found {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-
-	// Drop a PrtScn screenshot on Interchange 2nd floor (y=29).
-	shotPath := filepath.Join(shotsDir, "2026-12-26[15-03]_10.0, 29.0, 20.0_0.0, 0.0, 0.0, 1.0_1.4.0.0 (0).png")
+	// The shot may be discovered before the next regular log poll.
+	shotPath := filepath.Join(shotsDir, "2026-12-26[15-03]_10.0, 36.0, 20.0_0.0, 0.0, 0.0, 1.0_1.4.0.0 (0).png")
 	if err := os.WriteFile(shotPath, []byte("png"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -672,7 +840,7 @@ func TestParseRadioArgsPortalAndURLAlias(t *testing.T) {
 		want string
 	}{
 		{"portal double dash", []string{"--portal", "https://portal.example", "--token", "tok123"}, "https://portal.example"},
-		{"portal single dash", []string{"-portal", "http://192.168.0.236:8765", "-token", "tok123"}, "http://192.168.0.236:8765"},
+		{"portal single dash", []string{"-portal", "http://192.168.1.20:8765", "-token", "tok123"}, "http://192.168.1.20:8765"},
 		{"url double dash alias", []string{"--url", "https://alias.example", "--token", "tok123"}, "https://alias.example"},
 		{"url single dash alias", []string{"-url", "https://alias2.example", "-token", "tok123"}, "https://alias2.example"},
 	}

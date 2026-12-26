@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 [Service]
 UMask=0077
 Environment=GOMEMLIMIT=112MiB GOMAXPROCS=2
-Environment=NO_PROXY=json.tarkov.dev,status.escapefromtarkov.com,tarkovtracker.org,127.0.0.1,localhost
+Environment=NO_PROXY=status.escapefromtarkov.com,tarkovtracker.org,127.0.0.1,localhost
 EnvironmentFile=%h/.config/eft-shtab/env
 WorkingDirectory=%h/.local/share/eft-shtab
 ExecStartPre=/usr/bin/rm -f %h/.local/share/eft-shtab/control.sock

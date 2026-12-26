@@ -82,26 +82,38 @@ func (b *tgBot) edit(ctx context.Context, chat int64, msg int, panel tgPanel) tg
 	return b.call(ctx, "editMessageText", args, nil)
 }
 
-// tgStrictOp returns true ONLY for truly destructive/global operations that
-// must be guarded by global State.Revision (next raid reset and map switch).
+// Raid numbers start at one again after a wipe.
+func tgRaidRef(s State) string {
+	return strconv.FormatInt(int64(s.SeasonID), 36) + "." + strconv.FormatInt(int64(s.Raid.Number), 36)
+}
+
 func tgStrictOp(op string) bool {
 	switch op {
-	case "reset", "choose", "recmap":
+	case "reset", "choose", "recmap", "wipec":
 		return true
 	}
 	return false
 }
 
+// Personal deltas carry the original revision for the server's per-player
+// check; unrelated changes by a teammate don't invalidate these buttons.
+func tgVersionedOp(op string) bool {
+	switch op {
+	case "take", "discard", "settleS", "settleD", "undo":
+		return true
+	}
+	return tgStrictOp(op)
+}
+
 func (p *tgPanel) row(s State, labelsAndOps ...string) {
-	raidPart := strconv.FormatInt(int64(s.Raid.Number), 36)
-	revPart := strconv.FormatInt(s.Revision, 36)
+	raidPart := tgRaidRef(s)
 	row := make([]tgButton, 0, len(labelsAndOps)/2)
 	for i := 0; i < len(labelsAndOps); i += 2 {
 		payload := labelsAndOps[i+1]
 		op, _ := tgSplit(payload)
 		rev := "-"
-		if tgStrictOp(op) {
-			rev = revPart
+		if tgVersionedOp(op) {
+			rev = strconv.FormatInt(s.Revision, 36)
 		}
 		row = append(row, tgButton{Text: tgClip(labelsAndOps[i], 56), Data: raidPart + ":" + rev + ":" + payload})
 	}
@@ -202,6 +214,12 @@ func tgGuideName(c Catalog, id string) string {
 	return id
 }
 
+const tgExitHelp = "/exit add Название — впиши название из игры. Для особых выходов укажи тип перед названием: car (машина), un (ООН), solo (соло)."
+
+func tgExitRef(r Raid, e Exit) string {
+	return tgRef(r.Map + ":" + norm(e.Name))
+}
+
 func tgExitLine(e Exit) string {
 	verdict := "проверить"
 	switch e.Verdict {
@@ -277,10 +295,15 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 		}
 		text.WriteString("\n\nВ личке: /goal цель · /keys ключи · /map карта")
 	} else {
+		if !group && !tgPlayer(s).Joined {
+			p.row(s, "Иду", "join")
+		}
 		p.row(s, "Жив", "alive", "Погиб", "dead", "Вышел", "out", "Пробежка", "run")
 		p.row(s, "ООН враждебна", "hostile", "ООН нейтральна", "peace")
 		if alive == 0 {
 			text.WriteString("\n\nИтоги: проверьте задания и вынос в личке /after. Затем /next.")
+		} else if len(s.Raid.Exits) == 0 {
+			text.WriteString("\n\nСписка выходов нет. " + tgExitHelp)
 		} else {
 			text.WriteString("\n\n«Есть» — лично проверил выход и его условия в игре.")
 			for i, e := range s.Raid.Exits {
@@ -300,7 +323,7 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 						break
 					}
 					if !e.Closed && e.Kind == "car" {
-						ref := tgRef(norm(e.Name))
+						ref := tgExitRef(s.Raid, e)
 						p.row(s, "✓ "+tgClip(e.Name, 22), "yes "+ref, "🚗 Уехала", "close "+ref)
 						exitRows++
 					}
@@ -314,7 +337,7 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 					if e.Closed || e.Kind == "car" || (e.Kind == "solo" && s.Raid.Group) {
 						continue
 					}
-					ref := tgRef(norm(e.Name))
+					ref := tgExitRef(s.Raid, e)
 					pair = append(pair, "✓ "+tgClip(e.Name, 24), "yes "+ref)
 					if len(pair) == 4 {
 						p.row(s, pair...)
@@ -408,17 +431,22 @@ func (p *tgPanel) pages(s State, op string, start, end, total int) {
 }
 
 func tgExits(s State, page int) tgPanel {
-	p := tgText("Сверь список в игре. «Есть» — только для тебя; закрытие — для всех.\n/exit add normal Название\nТипы: normal, car, un, solo.")
+	p := tgText("Сверь список в игре. «Есть» — твоя отметка; закрытие — для всех.")
 	v := tgPlayer(s)
 	exits := s.Raid.Exits
 	if len(exits) == 0 {
-		p.text += "\nНет вариантов. Добавьте вручную."
+		p.text += "\nСписка выходов пока нет."
 	}
+	if !v.Joined && !s.Admin {
+		p.text += "\nДля правок сначала нажми «Иду» или отправь /join."
+		p.row(s, "Иду", "join")
+	}
+	p.text += "\n" + tgExitHelp
 	start, end := tgPage(page, len(exits))
 	curPage := strconv.Itoa(start / tgPageSize)
 	for i := start; i < end; i++ {
 		e := exits[i]
-		ref := tgRef(norm(e.Name))
+		ref := tgExitRef(s.Raid, e)
 		p.text += "\n\n" + tgExitLine(e)
 		var confirmed []string
 		for _, other := range s.Players {
@@ -438,12 +466,16 @@ func tgExits(s State, page int) tgPanel {
 				row = append(row, "Есть: "+e.Name, "yes "+ref+" "+curPage)
 			}
 		}
-		if e.Closed {
-			row = append(row, "Открыть: "+e.Name, "open "+ref+" "+curPage)
-		} else {
-			row = append(row, "Закрыть: "+e.Name, "close "+ref+" "+curPage)
+		if v.Joined || s.Admin {
+			if e.Closed {
+				row = append(row, "Открыть: "+e.Name, "open "+ref+" "+curPage)
+			} else {
+				row = append(row, "Закрыть: "+e.Name, "close "+ref+" "+curPage)
+			}
 		}
-		p.row(s, row...)
+		if len(row) > 0 {
+			p.row(s, row...)
+		}
 	}
 	p.pages(s, "exit", start, end, len(exits))
 	p.home(s)
@@ -560,7 +592,15 @@ func tgKeys(s State, c Catalog, page int) tgPanel {
 func tgRef(id string) string { return hex.EncodeToString(digest(id)[:8]) }
 
 func tgMaps(s State, c Catalog) tgPanel {
-	p := tgText("Карта: " + tgMapName(c, s.Raid.Map) + ". Изменить можно до старта: /map название\n/pin 25 50 Сбор — проценты слева и сверху. /unpin код — удалить.")
+	p := tgText("Карта: " + tgMapName(c, s.Raid.Map))
+	if !s.Raid.Active {
+		p.text += ". Изменить до старта: /map название"
+	}
+	if m := c.location(s.Raid.Map); m != nil && m.Image == "" {
+		p.text += "\nПроверенной схемы нет. Сверяйте выходы в игре.\n" + tgExitHelp
+	} else {
+		p.text += "\n/pin 25 50 Сбор — проценты слева и сверху. /unpin код — удалить."
+	}
 	if !s.Raid.Active && s.Raid.RecommendedMap != "" && s.Raid.RecommendedMap != s.Raid.Map {
 		p.row(s, "🎯 Карта по пересечению: "+tgMapName(c, s.Raid.RecommendedMap), "choose "+tgRef(s.Raid.RecommendedMap))
 	}
@@ -583,19 +623,20 @@ func tgMaps(s State, c Catalog) tgPanel {
 func tgQuests(s State, c Catalog, page int, query string) tgPanel {
 	v := tgPlayer(s)
 	p := tgText("Задания: открой карточку, чтобы взять или отметить сдачу.\n/quest название — искать. Нет задания? /goal текст")
-	var list []Guide
-	query = strings.ToLower(query)
-	for _, g := range c.Guides {
+	var list []*Guide
+	key := catalogKey(query)
+	for i := range c.Guides {
+		g := &c.Guides[i]
 		if g.Kind != "quest" {
 			continue
 		}
-		if query != "" && !strings.Contains(strings.ToLower(g.Title+" "+g.Tags+" "+g.ID), query) {
+		if query != "" && (key == "" || !strings.Contains(catalogKey(g.Title+" "+g.Tags+" "+g.ID+" "+g.Trader), key)) {
 			continue
 		}
 		list = append(list, g)
 	}
-	slices.SortStableFunc(list, func(a, b Guide) int {
-		score := func(g Guide) int {
+	slices.SortStableFunc(list, func(a, b *Guide) int {
+		score := func(g *Guide) int {
 			if slices.Contains(v.Tasks, g.ID) {
 				return 0
 			}
@@ -627,7 +668,7 @@ func tgQuests(s State, c Catalog, page int, query string) tgPanel {
 		} else if done {
 			label = "Сдано · " + label
 		}
-		needs, keys := tgQuestBundle(g)
+		needs, keys := tgQuestBundle(*g)
 		if !taken && !done && (len(needs) > 0 || len(keys) > 0) {
 			p.row(s, tgClip(label, 34), "guide "+ref+" "+curPage, "📦 +лут/ключи", "bundle "+ref+" "+curPage)
 		} else {

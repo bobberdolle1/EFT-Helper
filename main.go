@@ -87,7 +87,7 @@ func (s *server) background(ctx context.Context) {
 		job, cancel := context.WithTimeout(ctx, 6*time.Minute)
 		err := s.idx.Refresh(job)
 		cancel()
-		next := 2 * time.Hour
+		next := 15 * time.Minute
 		if err != nil {
 			log.Printf("catalog: %v", err)
 			next = 30 * time.Minute
@@ -158,6 +158,8 @@ func run(ctx context.Context) error {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var wg sync.WaitGroup
 	if err = s.control(ctx, &wg); err != nil {
 		return fmt.Errorf("private channel: %w", err)
@@ -204,6 +206,7 @@ func run(ctx context.Context) error {
 
 	log.Printf("EFT Helper listening on %s", webServer.Addr)
 	err = webServer.ListenAndServe()
+	cancel()
 	<-shutdownDone
 	// Wait for background/telegram/control goroutines before defer s.db.Close() runs.
 	done := make(chan struct{})
@@ -218,6 +221,9 @@ func run(ctx context.Context) error {
 	}
 	return err
 }
+
+const appVersion = "2.2.0"
+const userAgent = "Shtab/" + appVersion
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

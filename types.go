@@ -281,11 +281,11 @@ var builtinQuestBundles = map[string]struct {
 	"first-in-line": {needs: []GuideNeed{{Item: "Медицинский предмет", Count: 3, FIR: true}}},
 	"shortage":      {needs: []GuideNeed{{Item: "Аптечка Salewa", Count: 3, FIR: true}}},
 	"watch":         {keys: []string{"Ключ от спецтехники"}},
-	"aquarius":      {keys: []string{"Ключ от комнаты 206 (общага 2 эт.)"}, needs: []GuideNeed{{Item: "Бутылка воды 0.6л", Count: 3, FIR: true}}},
+	"aquarius":      {keys: []string{"Ключ от комнаты 206 (общага 2 эт.)"}, needs: []GuideNeed{{Item: "Вода (любой подходящий вариант)", Count: 3, FIR: true}}},
 	"extortionist":  {keys: []string{"Неизвестный ключ"}},
 	"delivery":      {keys: []string{"Ключ от офиса директора Tarcone"}},
-	"tanker":        {needs: []GuideNeed{{Item: "Маркер MS2000", Count: 4, FIR: false}}},
-	"gas-analyzer":  {needs: []GuideNeed{{Item: "Газоанализатор", Count: 3, FIR: true}}},
+	"tanker":        {needs: []GuideNeed{{Item: "Маркер MS2000", Count: 1, FIR: false}}},
+	"gas-analyzer":  {needs: []GuideNeed{{Item: "Газоанализатор", Count: 2, FIR: true}, {Item: "Газоанализатор для закладки", Count: 1}}},
 	"fishing":       {needs: []GuideNeed{{Item: "Бронежилет MF-UNTAR", Count: 1}, {Item: "Мультитул Leatherman", Count: 1}}},
 }
 

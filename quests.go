@@ -50,6 +50,7 @@ var curatedQuestAliases = map[string]string{
 	"deliveryfromthepast":     "delivery",
 	"нефтянка":                "tanker",
 	"bpdepot":                 "tanker",
+	"oilrun":                  "tanker",
 	"санэпидемнадзор":         "gas-analyzer",
 	"санэпидемнадзорчасть1":   "gas-analyzer",
 	"санэпиднадзорчасть1":     "gas-analyzer",
@@ -75,10 +76,13 @@ var curatedQuestAliases = map[string]string{
 	"оружейник1":              "gunsmith",
 	"оружейникмр133":          "gunsmith",
 	"gunsmithpart1":           "gunsmith",
+	"gunsmithmp133":           "gunsmith",
 }
 
+var questPunct = strings.NewReplacer("«", "", "»", "", "\"", "", "'", "", "·", "", ":", "", ",", "")
+
 func stripQuestPunct(s string) string {
-	return strings.NewReplacer("«", "", "»", "", "\"", "", "'", "", "·", "", ":", "", ",", "").Replace(norm(s))
+	return questPunct.Replace(norm(s))
 }
 
 func matchCuratedQuestID(entry *catalogEntry) string {
@@ -125,7 +129,7 @@ func enrichLocationsFromSnapshot(base []Location, snapshot *catalogSnapshot) []L
 		for _, lex := range live {
 			idx := slices.IndexFunc(exits, func(e Exit) bool { return norm(e.Name) == norm(lex.Name) })
 			if idx >= 0 {
-				if lex.HasPos {
+				if out[i].Bounds != nil && lex.HasPos && lex.X > 0 && lex.X < 100 && lex.Y > 0 && lex.Y < 100 {
 					exits[idx].X = lex.X
 					exits[idx].Y = lex.Y
 					exits[idx].HasPos = true
@@ -133,20 +137,9 @@ func enrichLocationsFromSnapshot(base []Location, snapshot *catalogSnapshot) []L
 						exits[idx].Side = lex.Side
 					}
 				}
-			} else if out[i].ID == "end-of-the-line" && lex.HasPos {
-				// Automatically adopt official End of the Line PMC extracts once tarkov.dev publishes them!
-				kind := lex.Kind
-				if kind == "" {
-					kind = "normal"
-				}
-				exits = append(exits, Exit{
-					Name:   lex.Name,
-					Kind:   kind,
-					X:      lex.X,
-					Y:      lex.Y,
-					HasPos: true,
-					Side:   lex.Side,
-				})
+			} else if out[i].ID == "end-of-the-line" {
+				// The dump may include world positions before we have a calibrated map.
+				exits = append(exits, Exit{Name: lex.Name, Kind: lex.Kind})
 			}
 		}
 		out[i].Exits = exits

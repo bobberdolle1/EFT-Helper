@@ -21,8 +21,8 @@ const (
 
 	winMBOK = 0x00000000
 
-	winHKEYCurrentUser  = 0x80000001
-	winHKEYLocalMachine = 0x80000002
+	winHKEYCurrentUser  = ^uintptr(0x7ffffffe)
+	winHKEYLocalMachine = ^uintptr(0x7ffffffd)
 	winKeyRead          = 0x20019
 	winKeyWOW6432Key    = 0x0200
 	winRegSZ            = 1
@@ -60,6 +60,7 @@ type winMsg struct {
 	LParam  uintptr
 	Time    uint32
 	Pt      winPoint
+	Private uint32
 }
 
 // runRadioHotkeys registers passive OS-level global hotkeys (zero overlays, zero hooks,
@@ -71,9 +72,8 @@ func runRadioHotkeys(ctx context.Context, bindings []radioHotkey, beep bool, log
 	}
 
 	type startResult struct {
-		tid        uint32
-		registered int
-		err        error
+		tid uint32
+		err error
 	}
 	started := make(chan startResult, 1)
 	loopDone := make(chan struct{})
@@ -120,10 +120,10 @@ func runRadioHotkeys(ctx context.Context, bindings []radioHotkey, beep bool, log
 		}()
 
 		if len(registeredIDs) == 0 {
-			started <- startResult{tid: tid, registered: 0, err: fmt.Errorf("no global hotkeys could be registered")}
+			started <- startResult{err: fmt.Errorf("no global hotkeys could be registered")}
 			return
 		}
-		started <- startResult{tid: tid, registered: len(registeredIDs)}
+		started <- startResult{tid: tid}
 
 		lastTrigger := make(map[int]time.Time, len(registeredIDs))
 		for {
@@ -194,6 +194,18 @@ func playRadioBeep() {
 	procMessageBeep.Call(winMBOK)
 }
 
+// Windows can redirect Documents (e.g. OneDrive) before the game creates
+// its screenshot folder. CSIDL_FLAG_DONT_VERIFY avoids creating it.
+func eftDocumentsDir() string {
+	const personal = 0x0005 | 0x4000
+	var path [syscall.MAX_PATH]uint16
+	getFolder := syscall.NewLazyDLL("shell32.dll").NewProc("SHGetFolderPathW")
+	if hr, _, _ := getFolder.Call(0, personal, 0, 0, uintptr(unsafe.Pointer(&path[0]))); hr != 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(path[:])
+}
+
 // discoverEFTInstallFromRegistry performs a passive read-only registry lookup for
 // Battlestate Games' official uninstall/install directory entries.
 func discoverEFTInstallFromRegistry() []string {
@@ -208,6 +220,9 @@ func discoverEFTInstallFromRegistry() []string {
 		{winHKEYLocalMachine, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\EscapeFromTarkov`, "InstallLocation", winKeyRead | winKeyWOW6432Key},
 		{winHKEYLocalMachine, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\EscapeFromTarkov`, "InstallLocation", winKeyRead},
 		{winHKEYCurrentUser, `Software\Battlestate Games\Escape from Tarkov`, "InstallLocation", winKeyRead},
+		{winHKEYCurrentUser, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\EscapeFromTarkov`, "InstallLocation", winKeyRead},
+		{winHKEYLocalMachine, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 3932890`, "InstallLocation", winKeyRead},
+		{winHKEYLocalMachine, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 3932890`, "InstallLocation", winKeyRead | winKeyWOW6432Key},
 	}
 	var out []string
 	seen := map[string]bool{}

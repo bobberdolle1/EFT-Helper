@@ -55,14 +55,14 @@ func TestSeasonRolloverAndCache(t *testing.T) {
 			Updated: now.Add(-14 * time.Hour).Unix(), // older than season.Start (-12h)
 		},
 		{
-			Hit:          Hit{Title: "Аптечка Salewa", URL: "https://tarkov.dev/item/salewa"},
-			ItemID:       "salewa-id",
-			Names:        catalogNames("Аптечка Salewa", "Salewa first aid kit"),
-			Prices:       "Терапевт ЛЛ1 — 18000 RUB",
-			FleaLow:      220,
-			FleaAvg:      250,
-			FleaCurrency: "EUR",
-			Updated:      now.Add(-10 * time.Hour).Unix(), // > 6h old, but within 24h TTL and >= season.Start
+			Hit:         Hit{Title: "Аптечка Salewa", URL: "https://tarkov.dev/item/salewa"},
+			ItemID:      "salewa-id",
+			Names:       catalogNames("Аптечка Salewa", "Salewa first aid kit"),
+			Prices:      "Терапевт ЛЛ1 — 18000 RUB",
+			FleaLow:     220,
+			FleaAvg:     250,
+			FleaScanned: now.Add(-time.Hour).Unix(),
+			Updated:     now.Add(-10 * time.Hour).Unix(), // > 6h old, but within 24h TTL and >= season.Start
 		},
 	}
 	snap := &catalogSnapshot{catalogHeader: catalogHeader{Season: season, Fetched: now, Count: len(rows)}, rows: rows}
@@ -78,10 +78,15 @@ func TestSeasonRolloverAndCache(t *testing.T) {
 	}
 
 	salewaHits := s.idx.Search("салева")
-	if len(salewaHits) != 1 || !strings.Contains(salewaHits[0].Text, "18000 RUB") || !strings.Contains(salewaHits[0].Text, "10ч назад") || !strings.Contains(salewaHits[0].Text, "220 EUR") {
-		t.Fatalf("expected 10h price with age label and EUR flea quote, got %+v", salewaHits)
+	if len(salewaHits) != 1 || !strings.Contains(salewaHits[0].Text, "18000 RUB") || !strings.Contains(salewaHits[0].Text, "10ч назад") ||
+		!strings.Contains(salewaHits[0].Text, "220 RUB") || !strings.Contains(salewaHits[0].Text, "1ч назад") {
+		t.Fatalf("expected independent trader and market ages and RUB flea estimate, got %+v", salewaHits)
 	}
 
+	evidence := s.evidence("Подскажи, у кого можно купить салеву и сколько она сейчас стоит?")
+	if len(evidence) == 0 || !strings.Contains(evidence[0].Text, "18000 RUB") {
+		t.Fatalf("item alias and price lost in natural-language question: %+v", evidence)
+	}
 	move(t, s, lead, Action{Kind: "join", On: true})
 	v := move(t, s, lead, Action{Kind: "task", Value: "eft:check", On: true})
 	if !strings.Contains(v.Plan[0], "Таможня") {
@@ -162,17 +167,8 @@ func TestEndOfTheLineLocationAndAllMapMetadata(t *testing.T) {
 	if eotl == nil {
 		t.Fatal("missing 12th map end-of-the-line")
 	}
-	if eotl.Name != "Конечная" || eotl.Image != "/maps/end-of-the-line.svg" {
-		t.Fatalf("unexpected end-of-the-line metadata: %+v", eotl)
-	}
-	hasUN := false
-	for _, ex := range eotl.Exits {
-		if ex.Name == "Терминал ООН" && ex.Kind == "un" && ex.HasPos {
-			hasUN = true
-		}
-	}
-	if !hasUN || len(eotl.Exits) < 3 {
-		t.Fatalf("expected UNTAR exit with coords on end-of-the-line, got %+v", eotl.Exits)
+	if eotl.Name != "Конечная" || eotl.Bounds != nil || len(eotl.Exits) != 0 {
+		t.Fatalf("unverified map calibration or extracts: %+v", eotl)
 	}
 	for _, alias := range []string{"eotl", "end_of_the_line", "конечная", "metro", "depot", "end-of-the-line"} {
 		if got := resolveMapAlias(cat, alias); got != "end-of-the-line" {
@@ -183,6 +179,9 @@ func TestEndOfTheLineLocationAndAllMapMetadata(t *testing.T) {
 		}
 	}
 	for _, loc := range locs {
+		if loc.ID == "end-of-the-line" {
+			continue
+		}
 		if loc.Bounds == nil {
 			t.Errorf("map %s missing Bounds", loc.ID)
 		}
@@ -190,7 +189,7 @@ func TestEndOfTheLineLocationAndAllMapMetadata(t *testing.T) {
 			t.Errorf("map %s missing Floors", loc.ID)
 		}
 		for _, ex := range loc.Exits {
-			if !ex.HasPos || !validCoord(ex.X) || !validCoord(ex.Y) {
+			if ex.HasPos && (!validCoord(ex.X) || !validCoord(ex.Y)) {
 				t.Errorf("map %s exit %q missing valid coords: %+v", loc.ID, ex.Name, ex)
 			}
 		}
@@ -294,6 +293,7 @@ func makeMockTarkovAPI(t *testing.T, opts struct {
 			"item-key ShortName":"Ключ депо",
 			"item-med1 Name":"Аптечка АИ-2",
 			"item-med2 Name":"Бинт стерильный",
+			"item-ssd Name":"Накопитель SSD",
 			"item-moonshine Name":"Самогон Fierce Hatchling"
 		}}`)
 	})
@@ -305,6 +305,7 @@ func makeMockTarkovAPI(t *testing.T, opts struct {
 			"item-key ShortName":"Depot Key",
 			"item-med1 Name":"AI-2 medkit",
 			"item-med2 Name":"Aseptic bandage",
+			"item-ssd Name":"SSD drive",
 			"item-moonshine Name":"Bottle of Fierce Hatchling moonshine",
 			"item-enonly Name":"UNTAR Radio Beacon"
 		}}`)
@@ -318,7 +319,7 @@ func makeMockTarkovAPI(t *testing.T, opts struct {
 		if opts.etagVer != nil {
 			v = opts.etagVer.Load()
 		}
-		mp5Base := 82000 + int(v-1)*1000
+		ssdBase := 80000 + int(v-1)*1000
 		corruptChunk := ""
 		if opts.corruptExtra {
 			// Malformed item (width is string instead of int) + EN-only item missing link!
@@ -329,22 +330,27 @@ func makeMockTarkovAPI(t *testing.T, opts struct {
 		}
 		body := fmt.Sprintf(`{"data":{"items":{
 			%s
-			"item-mp5":{"id":"item-mp5","name":"item-mp5 Name","shortName":"item-mp5 ShortName","normalizedName":"hk-mp5","link":"https://tarkov.dev/item/hk-mp5","updated":%q,"width":3,"height":2,"basePrice":%d,"avg24hPrice":450,"lastLowPrice":410,"types":["gun"],"buyFromTrader":[{"trader":"trader-pk","currency":"EUR","price":380,"minTraderLevel":1}]},
+			"item-mp5":{"id":"item-mp5","name":"item-mp5 Name","shortName":"item-mp5 ShortName","normalizedName":"hk-mp5","link":"https://tarkov.dev/item/hk-mp5","updated":%q,"width":3,"height":2,"basePrice":12132,"avg24hPrice":45000,"lastLowPrice":41000,"lastScan":"2020-12-07T12:00:00Z","types":["gun"],"buyFromTrader":[{"trader":"trader-pk","currency":"EUR","price":380,"minTraderLevel":1}]},
+			"item-ssd":{"id":"item-ssd","name":"item-ssd Name","basePrice":%d,"types":["barter"],"lastLowPrice":44998,"lastScan":%q},
 			"item-key":{"id":"item-key","name":"item-key Name","shortName":"item-key ShortName","normalizedName":"depot-key","link":"https://tarkov.dev/item/depot-key","updated":%q,"width":1,"height":1,"basePrice":15000,"types":["keys"]},
 			"item-med1":{"id":"item-med1","name":"item-med1 Name","normalizedName":"ai-2","link":"https://tarkov.dev/item/ai-2","updated":%q,"width":1,"height":1,"basePrice":3500,"types":["meds"]},
 			"item-med2":{"id":"item-med2","name":"item-med2 Name","normalizedName":"bandage","link":"https://tarkov.dev/item/bandage","updated":%q,"width":1,"height":1,"basePrice":1200,"types":["meds"]},
 			"item-moonshine":{"id":"item-moonshine","name":"item-moonshine Name","normalizedName":"moonshine","link":"https://tarkov.dev/item/moonshine","updated":%q,"width":1,"height":2,"basePrice":210000,"avg24hPrice":1950,"lastLowPrice":1800,"types":["provisions"]}
-		}}}`, corruptChunk, upd, mp5Base, upd, upd, upd, upd)
+		}}}`, corruptChunk, upd, ssdBase, upd, upd, upd, upd, upd)
 		writeJSON(w, r, verTag("items"), false, body)
 	})
 	mux.HandleFunc("/pvp-season/maps_ru", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, r, "", true, `{"data":{"69ff00000000000000000012 name":"Конечная","ex_eotl_un":"Терминал ООН","ex_eotl_new":"Служебный люк"}}`)
+		writeJSON(w, r, "", true, `{"data":{"69ff00000000000000000012 name":"Конечная","ex_eotl_un":"Терминал ООН","ex_eotl_new":"Служебный люк","outside":"Пункт МЧС","tutorial":"Пункт МЧС"}}`)
 	})
 	mux.HandleFunc("/pvp-season/maps_en", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, "", true, `{"data":{"69ff00000000000000000012 name":"End of the Line","ex_eotl_un":"UN Terminal","ex_eotl_new":"Service Hatch"}}`)
 	})
 	mux.HandleFunc("/pvp-season/maps", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, "", false, `{"data":{"maps":{
+			"68236e8153654e8c1200798a":{"normalizedName":"ground-zero-tutorial","nameId":"Sandbox_start",
+				"extracts":[{"name":"tutorial","faction":"pmc","position":{"x":5,"z":10}}]},
+			"653e6760052c01c1c805532f":{"normalizedName":"ground-zero","nameId":"Sandbox",
+				"extracts":[{"name":"outside","faction":"pmc","position":{"x":-527.87,"z":288.23}}]},
 			"69ff00000000000000000012":{
 				"id":"69ff00000000000000000012",
 				"name":"69ff00000000000000000012 name",
@@ -361,6 +367,10 @@ func makeMockTarkovAPI(t *testing.T, opts struct {
 	mux.HandleFunc("/pvp-season/tasks_ru", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, "", true, `{"data":{
 			"task-gs1 name":"Оружейник. Часть 1",
+			"task-branch name":"Вторая попытка",
+			"obj-plant":"Заложить аптечку",
+			"obj-mark":"Пометить груз",
+			"obj-money":"Передать рубли",
 			"obj-gs1":"Собрать обновлённый UNTAR MP-133 (эрго >50)",
 			"task-eotl1 name":"Разведка депо",
 			"obj-eotl-give":"Сдать HK MP5",
@@ -384,6 +394,19 @@ func makeMockTarkovAPI(t *testing.T, opts struct {
 		}
 		body := fmt.Sprintf(`{"data":{"tasks":{
 			%s
+			"task-branch":{
+				"name":"task-branch name","factionName":"BEAR",
+				"taskRequirements":[{"task":"task-gs1","status":["failed"]}],
+				"objectives":[
+					{"type":"findItem","items":["item-med1"],"foundInRaid":true,"count":2},
+					{"type":"giveItem","items":["item-med1"],"foundInRaid":true,"count":2},
+					{"type":"plantItem","items":["item-med1"],"count":1,"description":"obj-plant"},
+					{"type":"mark","markerItem":"item-med2","count":1,"description":"obj-mark","maps":["653e6760052c01c1c805532f"]},
+					{"type":"mark","markerItem":"item-med2","count":1,"description":"obj-mark","maps":["65b8d6f5cdde2479cb2a3125"]},
+					{"type":"giveItem","items":["item-key"],"count":1000000,"description":"obj-money"},
+					{"type":"visit","optional":true,"requiredKeys":[["item-key"]],"maps":["56f40101d2720b2a4d8b45d6"]}
+				]
+			},
 			"task-gs1":{
 				"id":"task-gs1",
 				"name":"task-gs1 name",
@@ -391,7 +414,7 @@ func makeMockTarkovAPI(t *testing.T, opts struct {
 				"trader":"trader-mech",
 				"wikiLink":"https://escapefromtarkov.fandom.com/wiki/Gunsmith_-_Part_1",
 				"minPlayerLevel":2,
-				"objectives":[{"id":"o1","description":"obj-gs1","type":"buildWeapon","count":1}]
+				"objectives":[{"id":"o1","description":"obj-gs1","type":"buildWeapon","count":1,"buildAttributes":{"ergonomics":{"value":50,"compareMethod":">"}}}]
 			},
 			"task-eotl1":{
 				"id":"task-eotl1",
@@ -488,6 +511,13 @@ func TestLiveSyncCorruptToleranceQuestsCultistModifiersAndForceRefresh(t *testin
 		t.Fatalf("EN-only fallback item missing or bad URL: %+v", hits)
 	}
 
+	if hits := s.idx.Search("MP5"); len(hits) == 0 || !strings.Contains(hits[0].Text, "380 EUR") || strings.Contains(hits[0].Text, "Барахолка") {
+		t.Fatalf("fresh trader offer must not revive last season's flea scan: %+v", hits)
+	}
+	if hits := s.idx.Search("SSD"); len(hits) != 1 || !strings.Contains(hits[0].Text, "44998 RUB") {
+		t.Fatalf("missing current RUB estimate: %+v", hits)
+	}
+
 	// 3. No dangling punctuation in hideout entry when station/trader translation missing!
 	if hits := s.idx.Search("Верстак"); len(hits) == 0 {
 		t.Fatal("missing Workbench hideout entry")
@@ -517,11 +547,37 @@ func TestLiveSyncCorruptToleranceQuestsCultistModifiersAndForceRefresh(t *testin
 	if gsMatches != 1 || gsGuide == nil {
 		t.Fatalf("expected exactly 1 merged Gunsmith guide (no duplicate), got %d", gsMatches)
 	}
-	if !strings.Contains(gsGuide.Text, "обновлённый UNTAR MP-133") || !strings.Contains(gsGuide.Text, "Совет:") {
+	if !strings.Contains(gsGuide.Text, "обновлённый UNTAR MP-133") || !strings.Contains(gsGuide.Text, "Совет:") || !strings.Contains(gsGuide.Text, "эргономика > 50") {
 		t.Fatalf("expected live UNTAR objective + curated tip on Gunsmith, got %q", gsGuide.Text)
+	}
+	for _, query := range []string{"Оружейник", "MP-133"} {
+		matches := 0
+		for _, h := range s.Search(query) {
+			if h.URL == gsGuide.URL && h.Title == gsGuide.Title {
+				matches++
+				if !strings.Contains(h.Text, "Совет:") {
+					t.Errorf("search %q lost the curated hint: %s", query, h.Text)
+				}
+			}
+		}
+		if matches != 1 {
+			t.Errorf("search %q returned %d copies of the same quest", query, matches)
+		}
 	}
 	if !slices.Contains(gsGuide.Unlocks, "Разведка депо") {
 		t.Fatalf("expected Gunsmith Unlocks to contain 'Разведка депо', got %+v", gsGuide.Unlocks)
+	}
+
+	branch := cat.guide("eft:task-branch")
+	if branch == nil || !slices.Contains(branch.Prerequisites, "Оружейник. Часть 1 (провалено)") || slices.Contains(gsGuide.Unlocks, branch.Title) {
+		t.Fatalf("quest unlocked by failure only: %+v, unlocks %v", branch, gsGuide.Unlocks)
+	}
+	if branch.Map != "ground-zero" || len(branch.Keys) != 0 || !strings.Contains(branch.Text, "BEAR") || !strings.Contains(branch.Text, "1000000") {
+		t.Fatalf("optional objectives or instance IDs corrupted quest: %+v", branch)
+	}
+	if len(branch.Needs) != 3 || !branch.Needs[0].FIR || branch.Needs[0].Count != 2 || branch.Needs[1].Count != 2 ||
+		branch.Needs[2].FIR || branch.Needs[2].Count != 1 {
+		t.Fatalf("find/give, plant and repeated marks counted incorrectly: %+v", branch.Needs)
 	}
 
 	// 5. Dynamic maps endpoint mapped new ObjectID -> "end-of-the-line", plus Needs/Keys/Prereqs!
@@ -563,22 +619,30 @@ func TestLiveSyncCorruptToleranceQuestsCultistModifiersAndForceRefresh(t *testin
 		t.Fatalf("add_quest_bundle did not apply live quest needs/keys: %+v", player(v, lead))
 	}
 
-	// Verify live End of the Line map adopted projected PMC extract from /maps!
+	offline := Catalog{Maps: locations()}
+	if !slices.Equal(cat.location("ground-zero").Exits, offline.location("ground-zero").Exits) {
+		t.Fatal("tutorial or out-of-bounds extracts replaced the calibrated map")
+	}
+
+	// Names may be available before a calibrated overview exists.
 	eotlLoc := cat.location("end-of-the-line")
 	hasNewExtract := false
 	for _, ex := range eotlLoc.Exits {
-		if ex.Name == "Служебный люк" && ex.HasPos {
+		if ex.HasPos {
+			t.Fatalf("uncalibrated extract projected onto the map: %+v", ex)
+		}
+		if ex.Name == "Служебный люк" {
 			hasNewExtract = true
 		}
 	}
 	if !hasNewExtract {
-		t.Fatalf("expected projected live extract 'Служебный люк' on end-of-the-line, got %+v", eotlLoc.Exits)
+		t.Fatalf("missing live extract name on end-of-the-line: %+v", eotlLoc.Exits)
 	}
 
-	// 6. ModifiersProvider returns live UNTAR perks with RU names & mapped canonical conflict IDs!
+	// 6. The partial live list must not remove supported perks or change validation.
 	mods := s.idx.SeasonModifiers()
-	if len(mods) != 3 {
-		t.Fatalf("expected 3 live modifiers, got %d: %+v", len(mods), mods)
+	if !slices.ContainsFunc(mods, func(m Modifier) bool { return m.ID == "lockpicker" }) {
+		t.Fatal("incomplete upstream translation list removed a supported modifier")
 	}
 	var pouchMod *Modifier
 	for i := range mods {
@@ -590,7 +654,7 @@ func TestLiveSyncCorruptToleranceQuestsCultistModifiersAndForceRefresh(t *testin
 		t.Fatalf("live perk parsing/mapping failed: %+v", pouchMod)
 	}
 
-	// 7. CultistProvider returns live basePrice items (MP5 + Moonshine)!
+	// 7. Rituals use basePrice, not the last scan or the trader offer.
 	cands := s.idx.CultistCandidates()
 	if len(cands) < 2 {
 		t.Fatalf("expected live Cultist candidates, got %+v", cands)
@@ -643,18 +707,14 @@ func TestLiveSyncCorruptToleranceQuestsCultistModifiersAndForceRefresh(t *testin
 	if err := s.idx.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// ForceRefresh MUST bypass TTL and pick up mp5Base = 83000!
+	// ForceRefresh must pick up the changed base price.
 	if err := s.idx.ForceRefresh(context.Background()); err != nil {
 		t.Fatalf("ForceRefresh failed: %v", err)
 	}
-	updatedMP5 := false
-	for _, c := range s.idx.CultistCandidates() {
-		if strings.Contains(c.Title, "MP5") && c.BaseValue == 83000 {
-			updatedMP5 = true
-		}
-	}
-	if !updatedMP5 {
-		t.Fatalf("ForceRefresh did not bypass TTL to pick up updated MP5 basePrice=83000: %+v", s.idx.CultistCandidates())
+	if !slices.ContainsFunc(s.idx.CultistCandidates(), func(c CultistCandidate) bool {
+		return strings.Contains(c.Title, "SSD") && c.BaseValue == 81000 && strings.Contains(c.Price, "405000")
+	}) {
+		t.Fatalf("ForceRefresh did not pick up new SSD value: %+v", s.idx.CultistCandidates())
 	}
 
 	// 9. Failed ForceRefresh NEVER deletes existing catalog-v1.jsonl or wipes in-memory snapshot!
@@ -667,6 +727,25 @@ func TestLiveSyncCorruptToleranceQuestsCultistModifiersAndForceRefresh(t *testin
 	}
 	if s.idx.current.Load() == nil || len(s.idx.Search("MP5")) == 0 {
 		t.Fatal("in-memory snapshot was wiped on failed refresh")
+	}
+}
+
+func TestCatalogDoesNotDowngradeOnSeasonOutage(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/pvp-season/season" {
+			t.Errorf("attempted to replace active season with %s", r.URL.Path)
+		}
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer api.Close()
+	now := time.Now()
+	snap := &catalogSnapshot{catalogHeader: catalogHeader{
+		Fetched: now, Season: catalogSeason{ID: "current", Start: now.Add(-time.Hour).UnixMilli()},
+	}}
+	idx := &index{apiBase: api.URL}
+	idx.current.Store(snap)
+	if idx.ForceRefresh(t.Context()) == nil || idx.current.Load() != snap {
+		t.Fatal("manual refresh discarded an active season on metadata failure")
 	}
 }
 

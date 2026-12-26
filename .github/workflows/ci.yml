@@ -1,6 +1,6 @@
 name: CI
 
-on: [push, pull_request]
+on: workflow_dispatch
 
 permissions:
   contents: read
@@ -23,6 +23,7 @@ jobs:
         run: |
           node --check web/app.js
           node --check web/map.js
+          node --check web/atlas-data.js
           node --check deploy/install.mjs
           bash -n deploy/eft-share
       - name: Test squad server

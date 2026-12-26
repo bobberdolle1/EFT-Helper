@@ -58,12 +58,7 @@
         <div class="serial">NORVINSK REGION // SEC.02 // UNTAR CONTROL</div>
         <div class="brand"><img src="/mark.svg" alt="" width="40" height="40"><span>ШТАБ // ПЛАН Б</span></div>
         <h1>ПЛАН Б</h1>
-        <p class="splash-lead">Тактический терминал отряда Escape from Tarkov. Цели, выходы, живая карта и разбор лута без лишней возни.</p>
-        <div class="spec-grid">
-          <div><span class="spec-k">РЕЖИМ</span><span class="spec-v">SEASON 2 · UNTAR</span></div>
-          <div><span class="spec-k">КАРТЫ</span><span class="spec-v">12 ЛОКАЦИЙ + GPS</span></div>
-          <div><span class="spec-k">ПРОТОКОЛ</span><span class="spec-v">ZERO-CHEAT / READ-ONLY</span></div>
-        </div>
+        <p class="splash-lead">Соберите отряд, найдите общие задания и сверьте выходы. На карте видны метки друзей, в поиске — кому нужен найденный лут.</p>
       </div>
       <form id="auth" class="panel terminal-frame stack">
         <div class="term-head">
@@ -71,10 +66,10 @@
           <span class="badge untar">UNTAR S2</span>
         </div>
         <h2>ВХОД БОЙЦА</h2>
-        <p class="muted">Отправьте <strong class="mono">/web</strong> в личку <a id="bot-link" href="https://t.me/efthelper_bot" target="_blank" rel="noreferrer">@efthelper_bot</a> или введите код приглашения отряда.</p>
+        <p class="muted">Уже в отряде? Отправьте <strong class="mono">/web</strong> боту <a id="bot-link" href="https://t.me/efthelper_bot" target="_blank" rel="noreferrer">@efthelper_bot</a>. Впервые здесь? Попросите у командира приглашение.</p>
         <div id="tg-auto-note" class="callout untar" hidden>Подключаем через Telegram Mini App…</div>
         <label>
-          <span>ОДНОРАЗОВЫЙ КОД ИЛИ ИНВАЙТ</span>
+          <span>КОД ВХОДА ИЛИ ПРИГЛАШЕНИЕ</span>
           <input name="code" type="text" autocomplete="one-time-code" maxlength="48" autocapitalize="characters" spellcheck="false" placeholder="Например: A7X9K2..." required>
         </label>
         <div id="new-player-wrap" hidden>
@@ -86,7 +81,7 @@
         <button type="button" id="toggle-callsign" class="link">+ Новый боец без Telegram (указать позывной)</button>
         <p class="error" role="alert" id="login-error" hidden></p>
         <button class="primary" type="submit">ПОДКЛЮЧИТЬСЯ К ШТАБУ <svg class="icon"><use href="#arrow"/></svg></button>
-        <small>Сессия хранится 30 дней. Если открываете штаб из Telegram Mini App или по ссылке с кодом — вход автоматический.</small>
+        <small>Браузер запомнит вход на 30 дней. Не передавайте личный код другим игрокам.</small>
       </form>
     </div>
   </main>
@@ -129,7 +124,11 @@
 
         <section class="panel atlas" id="atlas" aria-label="Тактическая карта">
           <div id="viewport" tabindex="0" aria-label="Перемещение стрелками, масштаб плюс и минус">
-            <img id="terrain" alt="" draggable="false">
+            <div id="surface">
+              <img id="terrain" alt="" draggable="false">
+              <img id="floor-image" alt="" draggable="false" hidden>
+            </div>
+            <div id="landmarks" aria-hidden="true"></div>
             <div id="extract-layer"></div>
             <div id="gps-layer"></div>
             <div id="markers"></div>
@@ -137,11 +136,12 @@
           <div id="map-message" class="stack"></div>
           <div id="tools" hidden>
             <div class="toolbar">
-              <button type="button" id="placing" title="Поставить метку отряда на карте"><svg class="icon"><use href="#pin"/></svg><span>Метка</span></button>
-              <button type="button" id="pins-open" title="Список меток" aria-label="Список меток" disabled><svg class="icon"><use href="#list"/></svg><span id="pins-count">0</span></button>
-              <button type="button" id="toggle-extracts" title="Показать/скрыть выходы на карте" aria-pressed="true"><svg class="icon"><use href="#exit"/></svg><span class="hide-sm">Выходы</span></button>
-              <button type="button" id="toggle-gps" title="Показать/скрыть живые GPS-метки отряда" aria-pressed="true"><svg class="icon"><use href="#gps"/></svg><span id="gps-count">0</span></button>
-              <div id="floor-bar" class="floor-bar" hidden></div>
+              <button type="button" id="find-place" title="Найти ориентир, выход или игрока" aria-label="Поиск на карте"><svg class="icon"><use href="#search"/></svg><span>Найти</span></button>
+              <select id="floor-bar" aria-label="Этаж карты" hidden></select>
+              <button type="button" id="placing" title="Поставить метку отряда · ПКМ по карте" aria-label="Поставить метку"><svg class="icon"><use href="#pin"/></svg><span>Метка</span></button>
+              <button type="button" id="pins-open" title="Метки отряда" aria-label="Список меток" hidden><svg class="icon"><use href="#list"/></svg><span id="pins-count">0</span></button>
+              <button type="button" id="toggle-extracts" title="Показать или скрыть выходы" aria-label="Выходы" aria-pressed="true"><svg class="icon"><use href="#exit"/></svg><span>Выходы</span></button>
+              <button type="button" id="toggle-gps" title="Позиции по последним снимкам PrtScn" aria-label="Позиции отряда" aria-pressed="true" hidden><svg class="icon"><use href="#gps"/></svg><span id="gps-count">0</span></button>
               <button type="button" id="expand-map" title="Развернуть карту"><svg class="icon"><use id="expand-icon" href="#expand"/></svg></button>
             </div>
             <div class="zoom">
@@ -152,13 +152,12 @@
             <p id="pin-help" role="status" hidden>Кликните на точку карты · Esc для отмены</p>
           </div>
           <div class="map-links">
-            <a id="map-link" target="_blank" rel="noreferrer">Внешняя карта <svg class="icon"><use href="#external"/></svg></a>
-            <span id="map-telemetry" class="mono">X:-- Y:--</span>
+            <a id="map-link" target="_blank" rel="noreferrer">Tarkov.Help <svg class="icon"><use href="#external"/></svg></a>
+            <span id="map-telemetry" class="mono"></span>
             <span id="map-key" class="legend">
-              <i class="lg olive"></i>Сверен
-              <i class="lg ochre"></i>Проверить
-              <i class="lg untar"></i>ООН
-              <i class="lg rust"></i>Закрыт
+              <i class="lg olive"></i>Общий
+              <i class="lg ochre"></i>Сверить
+              <i class="lg rust"></i>Недоступен
             </span>
             <a href="/maps/credits.html" target="_blank" rel="noreferrer">Лицензии</a>
           </div>
@@ -228,7 +227,7 @@
         <button type="button" id="qs-close" class="tool" aria-label="Закрыть"><svg class="icon"><use href="#cross"/></svg></button>
       </div>
       <form id="qs-form" class="row search-bar">
-        <input id="qs-input" type="search" placeholder="Салева, газан, флешка, болты, 5.45 БП…" maxlength="120" autocomplete="off">
+        <input id="qs-input" type="search" placeholder="Салева, газан, флешка, болты, 5.45 БП…" aria-label="Название предмета или задания" maxlength="120" autocomplete="off">
         <button type="submit" class="primary"><svg class="icon"><use href="#search"/></svg>Проверить</button>
       </form>
       <div id="qs-squad-hint" class="muted"></div>

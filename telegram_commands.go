@@ -20,7 +20,7 @@ const tgHelp = `Штаб UNTAR v2.1 · /raid — карточка и кнопк�
 Лут: /loot — кому что нужно. /need 2 fir Салева (0 убрать). /found 1 Салева — в руках. /after — итоги и 1-клик разбор. /settle 1 Салева — зачесть частично.
 
 В рейде: /alive жив, /dead погиб, /out вышел, /run пробежка. /hostile ООН враждебна, /peace нейтральна.
-/exit — варианты (yes, no, close, open, add <normal|car|un|solo> Имя).
+/exit — варианты. /exit add Название — добавить обычный выход, /exit add car Название — машину. /exit yes Название — подтвердить.
 
 /undo — отменить последнее своё действие. /next — новый сбор после сверки итогов.`
 
@@ -83,7 +83,7 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		var err error
 		id, err = b.h.Redeem(actor.ID, name, arg)
 		if err != nil {
-			b.send(ctx, chat, tgText("Код не подошёл или истёк. Запроси новый и отправь его только в личке: /start код"))
+			b.send(ctx, chat, tgText(err.Error()+"\nДля входа отправь /start код только в личке с ботом."))
 			return
 		}
 		ok = true
@@ -190,7 +190,18 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		return
 	case "search":
 		p = b.search(arg, !private)
-	case "start", "raid":
+	case "start":
+		p = b.raidPanel(s, false)
+		intro := "Ты в отряде."
+		if !tgPlayer(s).Joined {
+			intro += " Нажми «Иду», чтобы участвовать в рейде."
+		}
+		intro += "\n/quest — выбрать задание, /web — открыть Штаб на телефоне или ПК."
+		if s.Admin {
+			intro += "\n/invite — пригласить друга."
+		}
+		p.text = intro + "\n\n" + p.text
+	case "raid":
 		p = b.raidPanel(s, false)
 	case "help":
 		p = tgHelpPanel(s)
@@ -223,9 +234,8 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 			break
 		}
 		a.Raid = s.Raid.Number
-		if a.Kind == "next" || a.Kind == "map" {
-			rev := s.Revision
-			a.Revision = &rev
+		if strictRevision(a.Kind) || a.Kind == "undo" {
+			a.Revision = &s.Revision
 		}
 		updated, err := b.h.Do(id, a)
 		if err != nil {
@@ -244,7 +254,14 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		case "need", "found", "settle":
 			p = tgNeeds(updated, a.Kind == "settle", 0)
 		case "addExit", "closeExit", "confirm":
-			p = tgExits(updated, 0)
+			page, name := 0, norm(a.Value)
+			for i, e := range updated.Raid.Exits {
+				if norm(e.Name) == name {
+					page = i / tgPageSize
+					break
+				}
+			}
+			p = tgExits(updated, page)
 		case "pin", "unpin":
 			p = tgMaps(updated, b.h.Catalog())
 		default:
@@ -266,30 +283,27 @@ func (b *tgBot) webPanel(id string) tgPanel {
 		return tgText("Не удалось выдать код. Попробуй позже.")
 	}
 	portal := strings.TrimRight(b.portalURL(), "/")
-	magic := portal + "/?code=" + code
+	magic := portal + "/#code=" + code
 	isHTTPS := strings.HasPrefix(portal, "https://")
 
 	var text strings.Builder
 	text.WriteString("🔐 Вход в Штаб (действует 10 минут, никому не пересылай)\n\n")
 	if isHTTPS {
 		text.WriteString("• С телефона: нажми «📱 Открыть Штаб (автологин)» — вход без кода.\n")
+		fmt.Fprintf(&text, "• С ПК: <a href=\"%s\">войти в браузере</a> или скопируй ссылку.\n\n", html.EscapeString(magic))
+	} else {
+		fmt.Fprintf(&text, "• Открой в браузере в сети Штаба:\n%s\n\n", html.EscapeString(magic))
 	}
-	fmt.Fprintf(&text, "• С ПК в 1 клик:\n%s\n\n", html.EscapeString(magic))
 	fmt.Fprintf(&text, "• Код вручную: <code>%s</code>", html.EscapeString(code))
 
 	p := tgPanel{text: text.String(), parseMode: "HTML", protect: true}
 	if isHTTPS {
 		p.rows = append(p.rows, []tgButton{{Text: "📱 Открыть Штаб (автологин)", WebApp: &tgWebApp{URL: portal}}})
-		p.rows = append(p.rows, []tgButton{
-			{Text: "🌐 Войти в браузере", URL: magic},
-			{Text: "📋 Код", Copy: &tgCopy{Text: code}},
-		})
-	} else {
-		p.rows = append(p.rows, []tgButton{
-			{Text: "📋 Скопировать код", Copy: &tgCopy{Text: code}},
-			{Text: "🔗 Скопировать ссылку", Copy: &tgCopy{Text: magic}},
-		})
 	}
+	p.rows = append(p.rows, []tgButton{
+		{Text: "📋 Скопировать код", Copy: &tgCopy{Text: code}},
+		{Text: "🔗 Скопировать ссылку", Copy: &tgCopy{Text: magic}},
+	})
 	return p
 }
 
@@ -358,20 +372,24 @@ func (b *tgBot) radioPanel(id, arg string) tgPanel {
 	if !ok {
 		return tgText("Токены радиостанции не поддерживаются.")
 	}
-	if strings.EqualFold(strings.TrimSpace(arg), "revoke") {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "revoke":
 		if err := rh.RevokeRadioToken(id); err != nil {
 			return tgText(err.Error())
 		}
 		return tgText("Токен eft-radio.exe отозван. Выпустить новый: /radio")
+	case "":
+	default:
+		return tgText("/radio — выпустить токен вместо прежнего. /radio revoke — отозвать.")
 	}
 	tok, err := rh.MintRadioToken(id)
 	if err != nil {
 		return tgText("Не удалось выпустить токен радиостанции. Попробуй позже.")
 	}
-	portal := strings.TrimRight(b.portalURL(), "/")
-	psCmd := fmt.Sprintf(`.\deploy\bridge.ps1 -PortalUrl %s -Token %s`, portal, tok)
+	portal := strings.ReplaceAll(strings.TrimRight(b.portalURL(), "/"), "'", "''")
+	psCmd := fmt.Sprintf(`powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge.ps1 -PortalUrl '%s'`, portal)
 	text := fmt.Sprintf(
-		"📡 Личный токен для eft-radio.exe выпущен (прежний заменён). Никому не передавай!\n\nКоманда для PowerShell (Friend Mode):\n<code>%s</code>\n\nТокен отдельно: <code>%s</code>\nОтозвать токен: /radio revoke",
+		"Выдан личный токен. Прежний больше не работает. Никому не передавай токен!\n\n1. Скачай и распакуй ZIP на игровом ПК.\n2. Открой PowerShell в папке с bridge.ps1 и eft-radio.exe. Выполни:\n<code>%s</code>\n3. По запросу вставь токен: <code>%s</code>\n\nОтозвать: /radio revoke",
 		html.EscapeString(psCmd), html.EscapeString(tok),
 	)
 	return tgPanel{
@@ -379,9 +397,10 @@ func (b *tgBot) radioPanel(id, arg string) tgPanel {
 		parseMode: "HTML",
 		protect:   true,
 		rows: [][]tgButton{
+			{{Text: "Скачать радио для Windows (ZIP)", URL: "https://github.com/bobberdolle1/EFT-Helper/releases/latest/download/eft-radio-windows.zip"}},
 			{
-				{Text: "📋 Команда PowerShell", Copy: &tgCopy{Text: psCmd}},
-				{Text: "🔑 Токен", Copy: &tgCopy{Text: tok}},
+				{Text: "Копировать команду", Copy: &tgCopy{Text: psCmd}},
+				{Text: "Копировать токен", Copy: &tgCopy{Text: tok}},
 			},
 		},
 	}
@@ -636,6 +655,7 @@ func (b *tgBot) parseAction(cmd, arg string) (Action, string) {
 		return Action{Kind: cmd, Value: item, Count: count, On: fir}, ""
 	case "exit":
 		op, name := tgSplit(arg)
+		op = strings.ToLower(op)
 		if name != "" {
 			switch op {
 			case "yes", "no":
@@ -644,12 +664,19 @@ func (b *tgBot) parseAction(cmd, arg string) (Action, string) {
 				return Action{Kind: "closeExit", Value: name, On: op == "close"}, ""
 			case "add":
 				kind, value := tgSplit(name)
-				if value != "" {
-					return Action{Kind: "addExit", Value: value, Extra: kind}, ""
+				kind = strings.ToLower(kind)
+				switch kind {
+				case "normal", "car", "un", "solo":
+					if value == "" {
+						return Action{}, "После типа выхода укажи его название из игры."
+					}
+				default:
+					kind, value = "normal", name
 				}
+				return Action{Kind: "addExit", Value: value, Extra: kind}, ""
 			}
 		}
-		return Action{}, "Примеры: /exit add car Машина · /exit yes Машина · /exit no Машина · /exit close Машина · /exit open Машина"
+		return Action{}, tgExitHelp + "\n/exit yes Название — подтвердить, no — снять отметку, close — закрыть, open — открыть."
 	}
 	return tgFixed(cmd), ""
 }

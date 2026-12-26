@@ -38,7 +38,7 @@ var needAliasGroups = [][]string{
 	{"flashdrive", "secureflashdrive", "флешка", "флэшка", "флешки", "флэшки", "флешку", "флэшку", "флешнакопитель", "флэшнакопитель"},
 	{"ledx", "ледекс", "ледх"},
 	{"morphine", "морфий", "морфия", "морфием", "морфин"},
-	{"sparkplug", "свечазажигания", "свечизажигания", "свеча", "свечи", "свечей", "карбюратор"},
+	{"sparkplug", "свечазажигания", "свечизажигания", "свеча", "свечи", "свечей"},
 	{"gpu", "graphicscard", "видеокарта", "видюха", "видяха", "графическаякарта"},
 	{"tushonka", "beefstew", "тушенка", "тушенки", "тушенку", "говядина"},
 	{"iskra", "искра", "искры", "искру"},
@@ -181,19 +181,39 @@ func (s *server) Search(query string) []Hit {
 			result = append(result, Hit{Title: n.Item + " → " + p.Name, Text: text})
 		}
 	}
+	ranked := s.idx.Search(query)
 	var secondary []Hit
 	for _, g := range s.Catalog().Guides {
 		if strings.HasPrefix(g.ID, "eft:") {
 			continue
-		} // ranked by the index
+		}
 		h := Hit{g.Title, g.Text, g.URL}
-		if strings.Contains(norm(g.Title), q) {
+		titleMatch := strings.Contains(norm(g.Title), q)
+		// A curated quest can also be one of the eight ranked API hits.
+		// Keep its live objectives and local tip together in one card.
+		indexed := false
+		for i, hit := range ranked {
+			if hit.Title == g.Title && hit.URL == g.URL {
+				indexed = true
+				if titleMatch {
+					ranked[i] = Hit{}
+				} else {
+					ranked[i] = h
+				}
+				break
+			}
+		}
+		if titleMatch {
 			result = append(result, h)
-		} else if strings.Contains(norm(g.Tags), q) || strings.Contains(norm(g.Text), q) {
+		} else if !indexed && (strings.Contains(norm(g.Tags), q) || strings.Contains(norm(g.Text), q)) {
 			secondary = append(secondary, h)
 		}
 	}
-	result = append(result, s.idx.Search(query)...)
+	for _, h := range ranked {
+		if h.Title != "" {
+			result = append(result, h)
+		}
+	}
 	result = append(result, secondary...)
 	return result[:min(24, len(result))]
 }
@@ -243,7 +263,7 @@ func cookie(w http.ResponseWriter, r *http.Request, value string) {
 	if value == "" {
 		age = -1
 	}
-	http.SetCookie(w, &http.Cookie{
+	c := http.Cookie{
 		Name:     "shtab",
 		Value:    value,
 		Path:     "/",
@@ -251,7 +271,27 @@ func cookie(w http.ResponseWriter, r *http.Request, value string) {
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		Secure:   isHTTPS(r),
-	})
+	}
+	// Telegram Web hosts the Mini App in a cross-site iframe. Keep its cookie
+	// scoped to that top-level site; ordinary browser logins remain Lax.
+	if c.Secure {
+		if r.URL.Path == "/api/auth/telegram" {
+			c.SameSite, c.Partitioned = http.SameSiteNoneMode, true
+		}
+		if value == "" || sessionOf(r) != "" {
+			// Partitioned and ordinary cookies are distinct, even with the same name.
+			old := c
+			old.Value, old.MaxAge = "", -1
+			old.Partitioned = !c.Partitioned
+			if old.Partitioned {
+				old.SameSite = http.SameSiteNoneMode
+			} else {
+				old.SameSite = http.SameSiteLaxMode
+			}
+			http.SetCookie(w, &old)
+		}
+	}
+	http.SetCookie(w, &c)
 }
 
 func clientIP(r *http.Request) string {
@@ -539,13 +579,7 @@ func (s *server) handler() http.Handler {
 	authed("GET /api/status", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.Status(r.Context())) })
 	authed("GET /api/cultist", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.CultistInfo()) })
 	authed("GET /api/modifiers", func(w http.ResponseWriter, r *http.Request, id string) {
-		mods := season2Modifiers
-		if p, ok := any(s.idx).(ModifiersProvider); ok {
-			if live := p.SeasonModifiers(); len(live) > 0 {
-				mods = live
-			}
-		}
-		respond(w, 200, map[string]any{"season": "Season 2: UNTAR Control", "modifiers": mods})
+		respond(w, 200, map[string]any{"season": "Season 2: UNTAR Control", "modifiers": s.idx.SeasonModifiers()})
 	})
 	authed("GET /api/search", func(w http.ResponseWriter, r *http.Request, id string) {
 		q := clean(r.URL.Query().Get("q"))
@@ -603,7 +637,12 @@ func (s *server) handler() http.Handler {
 			fail(w, status, err.Error())
 			return
 		}
-		respond(w, 200, map[string]any{"code": code, "multi": req.Multi, "expiresAt": exp.Unix()})
+		respond(w, 200, map[string]any{
+			"code":      code,
+			"multi":     req.Multi,
+			"expiresAt": exp.Unix(),
+			"portalUrl": portalLink(s.portalURL, s.dir),
+		})
 	})
 	adminOnly("DELETE /api/invite", func(w http.ResponseWriter, r *http.Request, id string) {
 		revoked, err := s.RevokeInvites(id)
@@ -623,7 +662,7 @@ func (s *server) handler() http.Handler {
 			fail(w, status, err.Error())
 			return
 		}
-		respond(w, 200, map[string]string{"code": code})
+		respond(w, 200, map[string]string{"code": code, "portalUrl": portalLink(s.portalURL, s.dir)})
 	})
 
 	authed("POST /api/radio/token", func(w http.ResponseWriter, r *http.Request, id string) {
@@ -759,8 +798,13 @@ func (s *server) handler() http.Handler {
 	authed("GET /api/changes", s.changes)
 
 	protected := http.NewCrossOriginProtection().Handler(mux)
+	ancestors := "'none'"
+	if s.botToken != "" {
+		ancestors = "https://web.telegram.org"
+	}
+	csp := "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors " + ancestors + "; form-action 'self'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", csp)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

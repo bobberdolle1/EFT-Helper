@@ -360,11 +360,221 @@ func TestBatchKeysModifiersSettleAllAndQuestBundle(t *testing.T) {
 	}
 }
 
+func radioEvent(t *testing.T, s *server, id string, ev RadioEvent, applied bool) RadioEventResp {
+	t.Helper()
+	resp, err := s.IngestRadioEvent(id, ev)
+	if err != nil || !resp.OK || resp.Applied != applied {
+		t.Fatalf("%+v: got %+v, %v; want applied=%v", ev, resp, err, applied)
+	}
+	return resp
+}
+
+func TestRadioRaidLifecycle(t *testing.T) {
+	s, a, b := squad(t)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "unknown"}, false)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start"}, false)
+	radioEvent(t, s, b, RadioEvent{Type: "hotkey", Hotkey: "car_gone"}, false)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "bigmap", TS: 10}, true)
+	radioEvent(t, s, b, RadioEvent{Type: "map_loading", Map: "woods"}, false)
+	radioEvent(t, s, b, RadioEvent{Type: "raid_start", Map: "woods"}, false)
+	radioEvent(t, s, b, RadioEvent{Type: "hotkey", Hotkey: "dead"}, false)
+	if v := s.View(a); v.Raid.Map != "customs" || v.Raid.Group || player(v, b).Joined {
+		t.Fatalf("unrelated player changed raid: %+v", v)
+	}
+	radioEvent(t, s, b, RadioEvent{Type: "raid_start", Map: "customs", TS: 12}, true)
+	move(t, s, a, Action{Kind: "need", Value: "Болты", Count: 3})
+	move(t, s, a, Action{Kind: "found", Value: "Болты", Count: 2})
+	radioEvent(t, s, a, RadioEvent{Type: "raid_end", Map: "woods", Outcome: "dead"}, false)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_end", Outcome: "survived", TS: 20}, true)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "customs", TS: 21}, false)
+	radioEvent(t, s, b, RadioEvent{Type: "raid_end", Outcome: "dead", TS: 30}, true)
+	radioEvent(t, s, b, RadioEvent{Type: "raid_end", Outcome: "survived", TS: 31}, false)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "customs", TS: 10}, false)
+	v := s.View(a)
+	if !v.Raid.Group || player(v, a).Status != "out" || player(v, b).Status != "dead" || !v.CanUndo {
+		t.Fatalf("lost individual outcomes: %+v", v)
+	}
+	radioEvent(t, s, a, RadioEvent{Type: "map_loading", Map: "woods", TS: 40}, true)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "woods", TS: 41}, true)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "woods", TS: 41}, false)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_end", Outcome: "dead", TS: 20}, false)
+	v = s.View(a)
+	if v.Raid.Number != 2 || !v.Raid.Active || v.Raid.Map != "woods" || v.Raid.Group || player(v, b).Joined ||
+		v.CanUndo || player(v, a).Status != "alive" || player(v, a).Needs[0].Found != 2 {
+		t.Fatalf("bad next raid state: %+v", v)
+	}
+	radioEvent(t, s, a, RadioEvent{Type: "raid_end", Outcome: "runthrough", TS: 60}, true)
+	if player(s.View(a), a).Status != "run" {
+		t.Fatal("run-through was counted as an extraction")
+	}
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "woods", TS: 70}, true)
+	if s.View(a).Raid.Number != 3 {
+		t.Fatal("second run on the same map reused the previous raid")
+	}
+}
+
+func TestRadioGPSAndRally(t *testing.T) {
+	s, a, _ := squad(t)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "factory"}, true)
+	rally := RadioEvent{Type: "hotkey", Hotkey: "rally_pin", TS: 100}
+	radioEvent(t, s, a, rally, false)
+	for _, m := range []string{"unknown", "woods"} {
+		radioEvent(t, s, a, RadioEvent{Type: "position", Map: m}, false)
+		radioEvent(t, s, a, RadioEvent{Type: "hotkey", Map: m, Hotkey: "dead"}, false)
+	}
+	radioEvent(t, s, a, RadioEvent{Type: "position", X: 500}, false)
+	radioEvent(t, s, a, RadioEvent{Type: "position", X: 77, Z: -64.5, TS: 90}, true)
+	pos := s.View(a).Positions[a]
+	if !pos.HasMapXY || pos.MapX != 100 || pos.MapY != 0 || pos.Yaw != 270 {
+		t.Fatalf("factory corner/direction: %+v", pos)
+	}
+	radioEvent(t, s, a, RadioEvent{Type: "position", HasMapXY: true, MapX: 26, MapY: 72, Yaw: 135, TS: 95}, true)
+	radioEvent(t, s, a, RadioEvent{Type: "position", TS: 91}, false)
+	radioEvent(t, s, a, rally, true)
+	radioEvent(t, s, a, rally, false)
+	rally.TS += 200
+	radioEvent(t, s, a, rally, false)
+	v := s.View(a)
+	if v.Positions[a].Yaw != 135 || len(v.Raid.Pins) != 1 || v.Raid.Pins[0].X != 26 || v.Raid.Pins[0].Y != 72 {
+		t.Fatalf("incorrect preprojected position/rally: %+v", v)
+	}
+	radioEvent(t, s, a, RadioEvent{Type: "hotkey", Hotkey: "dead"}, true)
+	if len(s.View(a).Positions) != 0 {
+		t.Fatal("dead player's GPS still visible")
+	}
+}
+
+func TestRadioManualExitsWithoutCalibration(t *testing.T) {
+	s, a, _ := squad(t)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "end-of-the-line"}, true)
+	radioEvent(t, s, a, RadioEvent{Type: "position", X: 10, Z: 20}, false)
+	radioEvent(t, s, a, RadioEvent{Type: "position", HasMapXY: true, MapX: 22, MapY: 33}, false)
+	radioEvent(t, s, a, RadioEvent{Type: "hotkey", Hotkey: "rally_pin", HasMapXY: true, MapX: 22, MapY: 33}, false)
+	move(t, s, a, Action{Kind: "addExit", Extra: "normal", Value: "Из игры"})
+	v := move(t, s, a, Action{Kind: "confirm", Value: "Из игры", On: true})
+	if s.Catalog().location(v.Raid.Map).Bounds != nil || len(v.Positions) != 0 || len(v.Raid.Pins) != 0 ||
+		!strings.Contains(v.Plan[0], "Из игры") {
+		t.Fatalf("unexpected uncalibrated map guidance: %+v", v)
+	}
+}
+
+func TestUndoPreservesRadioAndTeamEdits(t *testing.T) {
+	s, a, b := squad(t)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "customs"}, true)
+	radioEvent(t, s, b, RadioEvent{Type: "raid_start", Map: "customs"}, true)
+	move(t, s, a, Action{Kind: "goal", Value: "Первая"})
+	move(t, s, a, Action{Kind: "goal", Value: "Вторая"})
+	radioEvent(t, s, a, RadioEvent{Type: "quest_completed", QuestID: "aquarius"}, true)
+	radioEvent(t, s, b, RadioEvent{Type: "hotkey", Hotkey: "dead"}, true)
+	rev := s.View(a).Revision
+	undo := Action{Kind: "undo", Raid: 1, Revision: &rev}
+	v := move(t, s, a, undo)
+	if player(v, a).Goal != "Первая" || len(player(v, a).Done) != 1 || player(v, b).Status != "dead" {
+		t.Fatalf("undo discarded radio edits: %+v", v)
+	}
+	if _, err := s.Do(a, undo); err == nil {
+		t.Fatal("same undo button rolled back a second change")
+	}
+	move(t, s, a, Action{Kind: "pin", Value: "Точка А"})
+	move(t, s, b, Action{Kind: "pin", Value: "Точка Б"})
+	v = move(t, s, a, Action{Kind: "undo"})
+	if len(v.Raid.Pins) != 1 || v.Raid.Pins[0].Owner != b {
+		t.Fatalf("wrong pin removed: %+v", v.Raid.Pins)
+	}
+}
+
+func TestExitOverrideResetPreservesClosures(t *testing.T) {
+	s, a, _ := squad(t)
+	move(t, s, a, Action{Kind: "join", On: true})
+	move(t, s, a, Action{Kind: "addExit", Value: "Личный", Extra: "normal"})
+	move(t, s, a, Action{Kind: "confirm", Value: "Личный", On: true})
+	name := s.View(a).Raid.Exits[0].Name
+	move(t, s, a, Action{Kind: "closeExit", Value: name, On: true})
+	v := move(t, s, a, Action{Kind: "remove_exit_override", Value: "Личный"})
+	if !v.Raid.Exits[0].Closed || len(player(v, a).Exits) != 0 {
+		t.Fatalf("reopened another exit or kept stale confirmations: %+v", v)
+	}
+}
+
+func TestSavedExitsRefreshedOnLoadAndUndo(t *testing.T) {
+	s, a, _ := squad(t)
+	move(t, s, a, Action{Kind: "map", Value: "end-of-the-line"})
+	move(t, s, a, Action{Kind: "addExit", Extra: "normal", Value: "Свой выход"})
+	move(t, s, a, Action{Kind: "closeExit", Value: "Свой выход", On: true})
+	legacy := s.state
+	legacy.Raid.Exits = append(legacy.Raid.Exits, Exit{Name: "Западный туннель", Kind: "normal", HasPos: true})
+	legacy.Positions = map[string]PlayerPos{a: {Map: legacy.Raid.Map, HasMapXY: true}}
+	old, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Revision++
+	current, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("UPDATE squad SET current=? WHERE slot=1", current); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("INSERT INTO undo_history(actor,raid,snapshot,created) VALUES(?,?,?,?)", a, legacy.Raid.Number, old, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openServer(s.dir, s.admins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.db.Close()
+	for _, v := range []State{reopened.View(a), move(t, reopened, a, Action{Kind: "undo"})} {
+		if len(v.Positions) != 0 || len(v.Raid.Exits) != 1 || v.Raid.Exits[0].Name != "Свой выход" || !v.Raid.Exits[0].Closed {
+			t.Fatalf("bad migration: %+v", v)
+		}
+	}
+}
+
+func TestRadioHotkeysUseCurrentExitConditions(t *testing.T) {
+	s, a, _ := squad(t)
+	radioEvent(t, s, a, RadioEvent{Type: "raid_start", Map: "customs"}, true)
+	for _, kind := range []string{"normal", "car", "un"} {
+		move(t, s, a, Action{Kind: "addExit", Value: kind, Extra: kind})
+		move(t, s, a, Action{Kind: "confirm", Value: kind, On: true})
+	}
+	plan := RadioEvent{Type: "hotkey", Hotkey: "plan_b"}
+	if resp := radioEvent(t, s, a, plan, false); resp.Message != "План Б: car" {
+		t.Fatal(resp.Message)
+	}
+	radioEvent(t, s, a, RadioEvent{Type: "hotkey", Hotkey: "car_gone"}, true)
+	if resp := radioEvent(t, s, a, plan, false); resp.Message != "План Б: un" {
+		t.Fatal(resp.Message)
+	}
+	radioEvent(t, s, a, RadioEvent{Type: "hotkey", Hotkey: "un_hostile"}, true)
+	if resp := radioEvent(t, s, a, plan, false); strings.Contains(resp.Message, "План Б:") {
+		t.Fatal(resp.Message)
+	}
+}
+
+func TestClearLastKey(t *testing.T) {
+	s, a, _ := squad(t)
+	for _, action := range []Action{{Kind: "remove_key", Value: "206"}, {Kind: "toggle_key", Value: "206"}, {Kind: "keys"}} {
+		move(t, s, a, Action{Kind: "add_key", Value: "206"})
+		p := player(move(t, s, a, action), a)
+		if len(p.KeyList) != 0 || p.Keys != "" {
+			t.Fatalf("%s restored a deleted key: %+v", action.Kind, p)
+		}
+	}
+}
+
 func TestQuestionWithQuestTitle(t *testing.T) {
 	s, _, _ := squad(t)
 	hits := s.evidence("Что проверять перед выполнением «По коням», если машина уехала?")
 	if len(hits) == 0 || hits[0].Title != "По коням" || !strings.Contains(hits[0].Text, "кордон") {
 		t.Fatalf("missing quest instructions: %v", hits)
+	}
+	hits = s.evidence("Кратко в одну строку: сколько аптечек Salewa с галкой сдать Терапевту по «Дефициту» в обычном PvP?")
+	if len(hits) != 1 || hits[0].Title != "Дефицит" || !strings.Contains(hits[0].Text, "3 Salewa") {
+		t.Fatalf("missing inflected quest title or unrelated sources: %v", hits)
 	}
 }
 
@@ -467,12 +677,12 @@ func TestPrivatePortalMiniAppRadioAndAdmin(t *testing.T) {
 	if r := request("POST", "radio/event", `{"type":"raid_start"}`, "", rt.Token, nil); r.Code != 200 || !s.View(a).Raid.Active {
 		t.Fatalf("radio raid_start failed: %d %s", r.Code, r.Body.String())
 	}
-	// Position with raw 3D (x, y, z) on Customs auto-projects via builtinMapBounds!
+	// A raw position includes world yaw; rotate it once for the map image.
 	if r := request("POST", "radio/event", `{"type":"position","map":"customs","x":163,"y":2.5,"z":-35,"yaw":90,"floor":"Ground"}`, "", rt.Token, nil); r.Code != 200 {
 		t.Fatalf("radio position failed: %d %s", r.Code, r.Body.String())
 	}
 	pos, ok := s.View(a).Positions[a]
-	if !ok || !pos.HasMapXY || pos.MapX <= 0 || pos.MapX >= 100 || pos.MapY <= 0 || pos.MapY >= 100 {
+	if !ok || !pos.HasMapXY || pos.MapX != 50 || pos.MapY != 50 || pos.Yaw != 270 {
 		t.Fatalf("unexpected projected position: %+v", pos)
 	}
 	if !player(s.View(a), a).RadioOnline {
@@ -577,10 +787,10 @@ func TestPortalLinkFlexibleDomains(t *testing.T) {
 		t.Fatalf("fallback failed: %s", got)
 	}
 	// Custom HTTPS public-url file (not restricted to .trycloudflare.com anymore!).
-	if err := os.WriteFile(filepath.Join(dir, "public-url"), []byte("https://bobpc.tail1234.ts.net/\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "public-url"), []byte("https://helper.tail1234.ts.net/\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := portalLink("http://localhost:8765", dir); got != "https://bobpc.tail1234.ts.net" {
+	if got := portalLink("http://localhost:8765", dir); got != "https://helper.tail1234.ts.net" {
 		t.Fatalf("custom https public-url rejected: %s", got)
 	}
 	// Rejects URLs with embedded credentials.
@@ -656,12 +866,6 @@ func TestSquadNeedSearchAliasesAndPinFloor(t *testing.T) {
 		if strings.Contains(h.Title, "Salewa") || strings.Contains(h.Title, "Flash") {
 			t.Errorf("Search(Газоанализатор) matched unrelated need: %+v", h)
 		}
-	}
-
-	// Verify builtinMapBounds fallback includes end-of-the-line matching locations.go.
-	b := defaultMapBounds("end-of-the-line")
-	if b == nil || b.Rotation != 180 || b.Bounds != [2][2]float64{{400, -400}, {-400, 400}} {
-		t.Fatalf("unexpected defaultMapBounds(end-of-the-line): %+v", b)
 	}
 
 	// Verify manual pin preserves floor tag passed via Action.Items[0].

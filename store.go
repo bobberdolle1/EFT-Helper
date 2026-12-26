@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -43,7 +45,7 @@ CREATE TABLE IF NOT EXISTS member(id TEXT PRIMARY KEY, telegram INTEGER UNIQUE);
 CREATE TABLE IF NOT EXISTS squad(slot INTEGER PRIMARY KEY CHECK(slot=1), current BLOB NOT NULL, previous BLOB, actor TEXT);
 CREATE TABLE IF NOT EXISTS codes(hash BLOB PRIMARY KEY, target TEXT REFERENCES member(id), expires INTEGER NOT NULL, multi INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(hash BLOB PRIMARY KEY, owner TEXT NOT NULL REFERENCES member(id), expires INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS undo_history(id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, raid INTEGER NOT NULL, snapshot BLOB NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS undo_history(id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, raid INTEGER NOT NULL, snapshot BLOB NOT NULL, result BLOB, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_undo_actor ON undo_history(actor, id DESC);
 CREATE TABLE IF NOT EXISTS radio_tokens(hash BLOB PRIMARY KEY, owner TEXT NOT NULL UNIQUE REFERENCES member(id) ON DELETE CASCADE, created INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tracker_tokens(owner TEXT PRIMARY KEY REFERENCES member(id) ON DELETE CASCADE, token TEXT NOT NULL, updated INTEGER NOT NULL);
@@ -80,6 +82,7 @@ type server struct {
 	undoActors   map[string]bool
 	multiInvites int
 	radioSeen    map[string]time.Time
+	radioRaidTS  map[string]int64
 	trackerSet   map[string]bool
 	lastBackup   time.Time
 	lastBackRev  int64
@@ -130,6 +133,7 @@ func openServer(dir string, admins map[int64]bool) (*server, error) {
 		cat:         Catalog{Maps: locations(), Guides: guides()},
 		undoActors:  map[string]bool{},
 		radioSeen:   map[string]time.Time{},
+		radioRaidTS: map[string]int64{},
 		trackerSet:  map[string]bool{},
 		playerRev:   map[string]int64{},
 	}
@@ -139,6 +143,17 @@ func openServer(dir string, admins map[int64]bool) (*server, error) {
 	}
 	s.idx = loadIndex(dir)
 	s.loadTasks()
+	// A persisted raid contains a copy of the previous catalog, not just IDs.
+	s.state.syncMapExits(s.cat.location(s.state.Raid.Map))
+	buf, err := json.Marshal(s.state)
+	if err == nil && !bytes.Equal(buf, s.raw) {
+		_, err = s.db.Exec("UPDATE squad SET current=? WHERE slot=1", buf)
+		s.raw = buf
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -148,6 +163,9 @@ func (s *server) init() error {
 	}
 	// Idempotent schema migration for pre-v2.1 databases lacking codes.multi.
 	if err := s.ensureColumn("codes", "multi", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("undo_history", "result", "BLOB"); err != nil {
 		return err
 	}
 	err := s.db.QueryRow("SELECT current FROM squad WHERE slot=1").Scan(&s.raw)
@@ -178,13 +196,10 @@ func (s *server) init() error {
 		}
 		log.Printf("store: saved map %q missing from catalog, falling back to %q", s.state.Raid.Map, fallback.ID)
 		s.state.setMap(fallback)
-		if buf, merr := json.Marshal(s.state); merr == nil {
-			s.raw = buf
-			_, _ = s.db.Exec("UPDATE squad SET current=? WHERE slot=1", s.raw)
-		}
 	}
 	// Normalize keys & modifier flags for existing players.
 	for i := range s.state.Players {
+		s.playerRev[s.state.Players[i].ID] = s.state.Revision
 		syncPlayerKeys(&s.state.Players[i])
 		if len(s.state.Players[i].Modifiers) > 0 {
 			if cleanIDs, flags, problem := computeModifierFlags(s.state.Players[i].Modifiers); problem == "" {
@@ -362,11 +377,8 @@ func (s *server) DoBatch(id string, actions []Action) (State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(actions) == 1 && actions[0].Kind == "undo" {
-		return s.doUndoLocked(id, actions[0])
-	}
 	for _, a := range actions {
-		if a.Kind == "undo" {
+		if a.Kind == "undo" && len(actions) != 1 {
 			return State{}, errors.New("Отмену нужно вызывать отдельным действием")
 		}
 		if a.Raid != s.state.Raid.Number {
@@ -385,65 +397,145 @@ func (s *server) DoBatch(id string, actions []Action) (State, error) {
 		}
 	}
 
+	if actions[0].Kind == "undo" {
+		return s.doUndoLocked(id)
+	}
 	var v State
 	if err := json.Unmarshal(s.raw, &v); err != nil {
 		return State{}, storage(err)
 	}
 	admin := s.owners[id]
-	prevRaid := s.state.Raid.Number
 	for _, a := range actions {
 		if err := v.apply(s.cat, id, admin, a); err != nil {
 			return State{}, err
 		}
 	}
-	v.Revision = s.state.Revision + 1
-	buf, err := json.Marshal(v)
-	if err != nil {
-		return State{}, storage(err)
+	if err := s.saveRaidLocked(v, id); err != nil {
+		return State{}, err
 	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return State{}, storage(err)
-	}
-	defer tx.Rollback()
-
-	if _, err = tx.Exec("UPDATE squad SET previous=?,actor=?,current=? WHERE slot=1", s.raw, id, buf); err != nil {
-		return State{}, storage(err)
-	}
-	if v.Raid.Number != prevRaid {
-		if _, err = tx.Exec("DELETE FROM undo_history"); err != nil {
-			return State{}, storage(err)
-		}
-	} else {
-		if _, err = tx.Exec("INSERT INTO undo_history(actor,raid,snapshot,created) VALUES(?,?,?,?)", id, v.Raid.Number, s.raw, time.Now().Unix()); err != nil {
-			return State{}, storage(err)
-		}
-		if _, err = tx.Exec(`DELETE FROM undo_history WHERE actor=? AND id NOT IN (SELECT id FROM undo_history WHERE actor=? ORDER BY id DESC LIMIT ?)`, id, id, maxUndoPerActor); err != nil {
-			return State{}, storage(err)
+	for _, a := range actions {
+		if a.Target != "" {
+			s.playerRev[a.Target] = s.state.Revision
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		return State{}, storage(err)
-	}
-
-	if v.Raid.Number != prevRaid {
-		s.undoActors = map[string]bool{}
-	} else {
-		s.undoActors[id] = true
-	}
-	s.playerRev[id] = v.Revision
-	s.publish(v, buf)
 	return s.viewLocked(id), nil
 }
 
-// doUndoLocked restores only the caller's own player record when teammates made
-// subsequent edits, or restores the full pre-action snapshot if the caller was
-// the latest actor (so global map/pin/exit actions undo cleanly too).
-func (s *server) doUndoLocked(id string, a Action) (State, error) {
-	if a.Raid != s.state.Raid.Number {
-		return State{}, errStale
+// Radio events are not manual actions, but they must invalidate undo history
+// at the same raid boundary as a manual "next".
+func (s *server) saveRaidLocked(v State, actor string) error {
+	v.Revision = s.state.Revision + 1
+	buf, err := json.Marshal(v)
+	if err != nil {
+		return storage(err)
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return storage(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("UPDATE squad SET previous=NULL,actor=NULL,current=? WHERE slot=1", buf); err != nil {
+		return storage(err)
+	}
+	newRaid := v.Raid.Number != s.state.Raid.Number
+	if newRaid {
+		if _, err = tx.Exec("DELETE FROM undo_history"); err != nil {
+			return storage(err)
+		}
+	} else if actor != "" {
+		if _, err = tx.Exec("INSERT INTO undo_history(actor,raid,snapshot,result,created) VALUES(?,?,?,?,?)", actor, v.Raid.Number, s.raw, buf, time.Now().Unix()); err != nil {
+			return storage(err)
+		}
+		if _, err = tx.Exec(`DELETE FROM undo_history WHERE actor=? AND id NOT IN (SELECT id FROM undo_history WHERE actor=? ORDER BY id DESC LIMIT ?)`, actor, actor, maxUndoPerActor); err != nil {
+			return storage(err)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return storage(err)
+	}
+	if newRaid {
+		clear(s.undoActors)
+	} else if actor != "" {
+		s.undoActors[actor] = true
+	}
+	if actor != "" {
+		s.playerRev[actor] = v.Revision
+	}
+	s.publish(v, buf)
+	return nil
+}
+
+// Reverse only changed fields. A subsequent edit to the same field is a
+// conflict, not permission to overwrite the newer value.
+func undoField[T any](current *T, before, after T) bool {
+	if reflect.DeepEqual(before, after) {
+		return true
+	}
+	if !reflect.DeepEqual(*current, after) {
+		return false
+	}
+	*current = before
+	return true
+}
+
+func undoChanges(next *State, before, after State) bool {
+	// Never rewind a shared map change or launch over activity in the new raid.
+	if before.Raid.Map != after.Raid.Map || before.Raid.Active != after.Raid.Active {
+		return false
+	}
+	sameMap := next.Raid.Map == after.Raid.Map
+	if !sameMap && (!reflect.DeepEqual(before.Raid, after.Raid) || !reflect.DeepEqual(before.ExitOverrides, after.ExitOverrides)) {
+		return false
+	}
+	if !undoField(&next.Raid.Exits, before.Raid.Exits, after.Raid.Exits) ||
+		!undoField(&next.ExitOverrides, before.ExitOverrides, after.ExitOverrides) {
+		return false
+	}
+	// Pins have immutable IDs. Keep pins placed by other players since then.
+	if !slices.Equal(before.Raid.Pins, after.Raid.Pins) {
+		for _, pin := range after.Raid.Pins {
+			if !slices.Contains(before.Raid.Pins, pin) {
+				i := slices.Index(next.Raid.Pins, pin)
+				if i < 0 {
+					return false
+				}
+				next.Raid.Pins = slices.Delete(next.Raid.Pins, i, i+1)
+			}
+		}
+		for _, pin := range before.Raid.Pins {
+			if !slices.Contains(after.Raid.Pins, pin) {
+				if len(next.Raid.Pins) >= 60 {
+					return false
+				}
+				next.Raid.Pins = append(next.Raid.Pins, pin)
+			}
+		}
+	}
+	for i := range before.Players {
+		b, a := &before.Players[i], &after.Players[i]
+		if reflect.DeepEqual(b, a) {
+			continue
+		}
+		p := player(*next, b.ID)
+		if p == nil || next.Raid.Active != after.Raid.Active && (b.Joined != a.Joined || b.Ready != a.Ready) ||
+			!sameMap && (!slices.Equal(b.Exits, a.Exits) || b.Ready != a.Ready) ||
+			!undoField(&p.Name, b.Name, a.Name) || !undoField(&p.Goal, b.Goal, a.Goal) ||
+			!undoField(&p.Joined, b.Joined, a.Joined) || !undoField(&p.Ready, b.Ready, a.Ready) ||
+			!undoField(&p.Hostile, b.Hostile, a.Hostile) || !undoField(&p.Status, b.Status, a.Status) ||
+			!undoField(&p.Exits, b.Exits, a.Exits) || !undoField(&p.Needs, b.Needs, a.Needs) ||
+			!undoField(&p.Tasks, b.Tasks, a.Tasks) || !undoField(&p.Done, b.Done, a.Done) ||
+			!undoField(&p.Keys, b.Keys, a.Keys) || !undoField(&p.KeyList, b.KeyList, a.KeyList) ||
+			!undoField(&p.Modifiers, b.Modifiers, a.Modifiers) || !undoField(&p.ModifierFlags, b.ModifierFlags, a.ModifierFlags) {
+			return false
+		}
+		if !p.Joined || p.Status != "alive" {
+			delete(next.Positions, p.ID)
+		}
+	}
+	return true
+}
+
+func (s *server) doUndoLocked(id string) (State, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return State{}, storage(err)
@@ -451,37 +543,42 @@ func (s *server) doUndoLocked(id string, a Action) (State, error) {
 	defer tx.Rollback()
 
 	var rowID int64
-	var snap []byte
-	err = tx.QueryRow("SELECT id, snapshot FROM undo_history WHERE actor=? AND raid=? ORDER BY id DESC LIMIT 1", id, s.state.Raid.Number).Scan(&rowID, &snap)
+	var snap, result []byte
+	err = tx.QueryRow("SELECT id, snapshot, result FROM undo_history WHERE actor=? AND raid=? ORDER BY id DESC LIMIT 1", id, s.state.Raid.Number).Scan(&rowID, &snap, &result)
 	if err == sql.ErrNoRows {
 		return State{}, errors.New("Нет действий для отмены в этом рейде")
 	}
 	if err != nil {
 		return State{}, storage(err)
 	}
-	var lastActor sql.NullString
-	_ = tx.QueryRow("SELECT actor FROM squad WHERE slot=1").Scan(&lastActor)
-
 	var prev State
 	if err = json.Unmarshal(snap, &prev); err != nil {
 		return State{}, storage(err)
 	}
-	var next State
-	if lastActor.Valid && lastActor.String == id {
-		// Caller was the last actor — full snapshot rollback preserves pin/exit/map undo.
-		next = prev
-	} else {
-		// Teammates edited since then — roll back ONLY caller's own Player record!
+	next := prev
+	if prev.Revision+1 != s.state.Revision {
+		var after State
+		if result != nil {
+			if err = json.Unmarshal(result, &after); err != nil {
+				return State{}, storage(err)
+			}
+		}
+		next = State{}
 		if err = json.Unmarshal(s.raw, &next); err != nil {
 			return State{}, storage(err)
 		}
-		oldMe := player(prev, id)
-		curMe := player(next, id)
-		if oldMe == nil || curMe == nil {
-			return State{}, errors.New("Не удалось восстановить твоё состояние")
+		after.Revision = next.Revision
+		if result != nil && reflect.DeepEqual(&next, &after) {
+			next = prev
+		} else if result == nil || !undoChanges(&next, prev, after) {
+			return State{}, errors.New("После этого действия данные изменились. Проверь их перед ручной правкой.")
 		}
-		*curMe = *oldMe
 	}
+	loc := s.cat.location(next.Raid.Map)
+	if loc == nil {
+		return State{}, errStale
+	}
+	next.syncMapExits(loc)
 	next.Revision = s.state.Revision + 1
 	buf, err := json.Marshal(next)
 	if err != nil {
@@ -503,6 +600,7 @@ func (s *server) doUndoLocked(id string, a Action) (State, error) {
 	} else {
 		delete(s.undoActors, id)
 	}
+	s.playerRev[id] = next.Revision
 	s.publish(next, buf)
 	return s.viewLocked(id), nil
 }
@@ -812,7 +910,11 @@ func (s *server) WipeSeason(adminID string) (State, error) {
 	if err = tx.Commit(); err != nil {
 		return State{}, storage(err)
 	}
-	s.undoActors = map[string]bool{}
+	clear(s.undoActors)
+	clear(s.radioRaidTS)
+	for _, p := range v.Players {
+		s.playerRev[p.ID] = v.Revision
+	}
 	s.publish(v, buf)
 	return s.viewLocked(adminID), nil
 }
@@ -863,6 +965,8 @@ func (s *server) KickPlayer(adminID, targetID string) (State, error) {
 		return State{}, storage(err)
 	}
 	delete(s.undoActors, targetID)
+	delete(s.playerRev, targetID)
+	delete(s.radioRaidTS, targetID)
 	delete(s.radioSeen, targetID)
 	delete(s.trackerSet, targetID)
 	s.publish(v, buf)
@@ -956,6 +1060,37 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 	}
 	s.radioSeen[id] = now
 	_, _ = s.db.Exec("UPDATE radio_tokens SET last_seen=? WHERE owner=?", now.Unix(), id)
+	evType := strings.ToLower(strings.TrimSpace(ev.Type))
+	ignore := func(msg string) (RadioEventResp, error) {
+		return RadioEventResp{OK: true, Message: msg, Revision: s.state.Revision}, nil
+	}
+	if evType == "heartbeat" {
+		s.notifyLocked()
+		return ignore("heartbeat")
+	}
+
+	mapID := s.state.Raid.Map
+	lifecycle := evType == "map_loading" || evType == "raid_start" || evType == "raid_end"
+	if lifecycle || evType == "position" || evType == "hotkey" {
+		if ev.Map != "" || evType == "map_loading" {
+			mapID = resolveMapAlias(s.cat, ev.Map)
+			if mapID == "" {
+				return ignore("unknown map: " + ev.Map)
+			}
+		}
+		if ev.TS > 0 && ev.TS < s.radioRaidTS[id] {
+			return ignore("stale raid event")
+		}
+		if evType == "raid_start" && ev.Map == "" && !player(s.state, id).Joined {
+			return ignore("waiting for map")
+		}
+		if evType != "map_loading" && evType != "raid_start" {
+			p := player(s.state, id)
+			if !s.state.Raid.Active || mapID != s.state.Raid.Map || !p.Joined || p.Status != "alive" {
+				return ignore("not playing on the active map")
+			}
+		}
+	}
 
 	var v State
 	if err := json.Unmarshal(s.raw, &v); err != nil {
@@ -967,21 +1102,29 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 	}
 	applied := false
 	msg := "ok"
-	evType := strings.ToLower(strings.TrimSpace(ev.Type))
-
 	switch evType {
-	case "heartbeat":
-		// Just refreshes online indicator & notifies if transitioning online.
-		s.notifyLocked()
-		return RadioEventResp{OK: true, Applied: false, Message: "heartbeat", Revision: s.state.Revision}, nil
-
-	case "map_loading":
-		mapID := resolveMapAlias(s.cat, ev.Map)
-		if mapID == "" {
-			return RadioEventResp{OK: true, Applied: false, Message: "unknown map: " + ev.Map, Revision: s.state.Revision}, nil
-		}
+	case "map_loading", "raid_start":
 		loc := s.cat.location(mapID)
-		if !v.Raid.Active && loc != nil && v.Raid.Map != loc.ID {
+		if v.Raid.Active {
+			// A second player's load, a reconnect or a solo run elsewhere
+			// must never reset a living teammate's raid.
+			if slices.ContainsFunc(v.Players, func(q Player) bool { return q.Joined && q.Status == "alive" }) {
+				if evType == "map_loading" || mapID != v.Raid.Map || p.Status != "alive" {
+					return ignore("raid in progress")
+				}
+			} else {
+				if ev.Map == "" || ev.TS > 0 && ev.TS == s.radioRaidTS[id] {
+					return ignore("waiting for next map")
+				}
+				v.Raid.Number++
+				v.setMap(loc)
+				// Unlike a manual "next", only enlist players loading the new raid.
+				for i := range v.Players {
+					v.Players[i].Joined = false
+				}
+				applied = true
+			}
+		} else if v.Raid.Map != mapID {
 			v.setMap(loc)
 			applied = true
 			msg = "map switched to " + loc.Name
@@ -989,49 +1132,34 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 		if !p.Joined {
 			p.Joined = true
 			applied = true
+			msg = "joined " + loc.Name
 		}
-
-	case "raid_start":
-		if ev.Map != "" {
-			if mapID := resolveMapAlias(s.cat, ev.Map); mapID != "" && !v.Raid.Active {
-				if loc := s.cat.location(mapID); loc != nil && v.Raid.Map != loc.ID {
-					v.setMap(loc)
-				}
+		if evType == "raid_start" {
+			if !v.Raid.Active {
+				v.Raid.Active = true
+				applied = true
+				msg = "raid started"
 			}
-		}
-		if !p.Joined {
-			p.Joined = true
-			applied = true
-		}
-		p.Status = "alive"
-		if !v.Raid.Active {
-			v.Raid.Active = true
-			v.Raid.Group = v.participants() > 1
-			applied = true
-			msg = "raid started"
-		} else if v.participants() > 1 && !v.Raid.Group {
-			v.Raid.Group = true
-			applied = true
-			msg = "late join registered"
+			if !v.Raid.Group && v.participants() > 1 {
+				v.Raid.Group = true
+				applied = true
+			}
 		}
 
 	case "raid_end":
-		if v.Raid.Active && p.Joined {
-			switch strings.ToLower(strings.TrimSpace(ev.Outcome)) {
-			case "survived", "out":
-				p.Status = "out"
-				applied = true
-			case "dead", "kia", "mia":
-				p.Status = "dead"
-				applied = true
-			case "run", "runthrough", "run_through":
-				p.Status = "run"
-				applied = true
-			}
-			if applied {
-				msg = "raid outcome: " + p.Status
-			}
+		switch strings.ToLower(strings.TrimSpace(ev.Outcome)) {
+		case "survived", "out":
+			p.Status = "out"
+		case "dead", "killed", "kia", "mia":
+			p.Status = "dead"
+		case "run", "runthrough", "run_through":
+			p.Status = "run"
+		default:
+			return ignore("unknown raid outcome")
 		}
+		delete(v.Positions, id)
+		applied = true
+		msg = "raid outcome: " + p.Status
 
 	case "quest_started", "quest_completed", "quest_failed":
 		qid := s.resolveQuestIDLocked(ev.QuestID)
@@ -1065,25 +1193,25 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 		if !validFloat(ev.X) || !validFloat(ev.Y) || !validFloat(ev.Z) || !validFloat(ev.Yaw) {
 			return RadioEventResp{}, errors.New("Некорректные координаты")
 		}
-		mapID := resolveMapAlias(s.cat, ev.Map)
-		if mapID == "" {
-			mapID = v.Raid.Map
+		bounds := s.cat.location(mapID).Bounds
+		if bounds == nil || mapID == "end-of-the-line" {
+			return ignore("map has no GPS calibration")
 		}
-		mapX, mapY, hasXY := ev.MapX, ev.MapY, ev.HasMapXY
-		if hasXY && (!validCoord(mapX) || !validCoord(mapY)) {
-			hasXY = false
-			mapX, mapY = 0, 0
+		if pos, ok := v.Positions[id]; ok && ts < pos.UpdatedAt {
+			return ignore("stale position")
 		}
-		if !hasXY {
-			bounds := defaultMapBounds(mapID)
-			if loc := s.cat.location(mapID); loc != nil && loc.Bounds != nil {
-				bounds = loc.Bounds
+		mapX, mapY := ev.MapX, ev.MapY
+		if ev.HasMapXY {
+			if !validCoord(mapX) || !validCoord(mapY) {
+				return ignore("invalid map coordinates")
 			}
-			if bounds != nil {
-				if mx, my, ok := worldToMapPercent(ev.X, ev.Z, *bounds); ok {
-					mapX, mapY, hasXY = mx, my, true
-				}
+		} else {
+			var ok bool
+			mapX, mapY, ok = worldToMapPercent(ev.X, ev.Z, *bounds)
+			if !ok {
+				return ignore("position outside map")
 			}
+			ev.Yaw -= bounds.Rotation
 		}
 		if v.Positions == nil {
 			v.Positions = map[string]PlayerPos{}
@@ -1096,7 +1224,7 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 			Z:         ev.Z,
 			MapX:      mapX,
 			MapY:      mapY,
-			HasMapXY:  hasXY,
+			HasMapXY:  true,
 			Yaw:       normalizeYaw(ev.Yaw),
 			Floor:     clean(ev.Floor),
 			UpdatedAt: ts,
@@ -1119,54 +1247,63 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 			}
 			msg = "car extract closed"
 		case "un_hostile":
-			if !p.Joined && v.Raid.Active {
-				p.Joined = true
-			}
+			applied = !p.Hostile
 			p.Hostile = true
-			applied = true
 			msg = "UNTAR marked hostile"
 		case "dead":
-			if v.Raid.Active {
-				if !p.Joined {
-					p.Joined = true
-				}
-				p.Status = "dead"
-				applied = true
-				msg = "marked KIA"
-			}
+			p.Status = "dead"
+			delete(v.Positions, id)
+			applied = true
+			msg = "marked KIA"
 		case "rally_pin":
-			mx, my := 50.0, 50.0
+			if mapID == "end-of-the-line" || s.cat.location(mapID).Bounds == nil {
+				return ignore("map has no GPS calibration")
+			}
+			if len(v.Raid.Pins) >= 60 {
+				return ignore("pin limit reached")
+			}
+			mx, my := ev.MapX, ev.MapY
 			floor := clean(ev.Floor)
-			if pos, ok := v.Positions[id]; ok && pos.HasMapXY && pos.Map == v.Raid.Map {
+			if !ev.HasMapXY {
+				pos, ok := v.Positions[id]
+				if !ok || !pos.HasMapXY || pos.Map != mapID || ts < pos.UpdatedAt || ts-pos.UpdatedAt > 180 {
+					return ignore("Сначала сделай свежий скриншот для GPS")
+				}
 				mx, my = pos.MapX, pos.MapY
 				if floor == "" {
 					floor = pos.Floor
 				}
-			} else if ev.HasMapXY && validCoord(ev.MapX) && validCoord(ev.MapY) {
-				mx, my = ev.MapX, ev.MapY
+			}
+			if !validCoord(mx) || !validCoord(my) {
+				return ignore("invalid rally coordinates")
+			}
+			if slices.ContainsFunc(v.Raid.Pins, func(pin Pin) bool {
+				return pin.Owner == id && pin.Kind == "rally" && pin.CreatedAt == ts && pin.X == mx && pin.Y == my
+			}) {
+				return ignore("duplicate rally pin")
 			}
 			label := clean(ev.Label)
 			if label == "" {
 				label = "Сбор (" + p.Name + ")"
 			}
-			if len(v.Raid.Pins) < 60 {
-				v.Raid.Pins = append(v.Raid.Pins, Pin{
-					ID:        token(8),
-					Owner:     id,
-					Label:     label,
-					Kind:      "rally",
-					Floor:     floor,
-					CreatedAt: ts,
-					X:         mx,
-					Y:         my,
-				})
-				applied = true
-				msg = "rally pin dropped"
-			}
-		case "plan_b":
-			// Force state revision bump so clients/Telegram refresh Plan B alert.
+			v.Raid.Pins = append(v.Raid.Pins, Pin{
+				ID:        token(8),
+				Owner:     id,
+				Label:     label,
+				Kind:      "rally",
+				Floor:     floor,
+				CreatedAt: ts,
+				X:         mx,
+				Y:         my,
+			})
 			applied = true
-			msg = "plan B recalculated"
+			msg = "rally pin dropped"
+		case "plan_b":
+			v.brief(s.cat)
+			if len(v.Plan) > 1 && strings.HasPrefix(v.Plan[1], "План Б:") {
+				return ignore(v.Plan[1])
+			}
+			return ignore("Нет подтверждённого запасного выхода")
 		default:
 			return RadioEventResp{}, errors.New("Неизвестная горячая клавиша: " + hk)
 		}
@@ -1175,19 +1312,15 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 		return RadioEventResp{}, errors.New("Неизвестный тип события: " + ev.Type)
 	}
 
-	if !applied {
-		return RadioEventResp{OK: true, Applied: false, Message: msg, Revision: s.state.Revision}, nil
+	if applied {
+		if err := s.saveRaidLocked(v, ""); err != nil {
+			return RadioEventResp{}, err
+		}
 	}
-	v.Revision = s.state.Revision + 1
-	buf, err := json.Marshal(v)
-	if err != nil {
-		return RadioEventResp{}, storage(err)
+	if lifecycle && ev.TS > 0 {
+		s.radioRaidTS[id] = ev.TS
 	}
-	if _, err = s.db.Exec("UPDATE squad SET current=? WHERE slot=1", buf); err != nil {
-		return RadioEventResp{}, storage(err)
-	}
-	s.publish(v, buf)
-	return RadioEventResp{OK: true, Applied: true, Message: msg, Revision: v.Revision}, nil
+	return RadioEventResp{OK: true, Applied: applied, Message: msg, Revision: s.state.Revision}, nil
 }
 
 func (s *server) resolveQuestIDLocked(raw string) string {
@@ -1217,35 +1350,27 @@ func (s *server) resolveQuestIDLocked(raw string) string {
 }
 
 func normalizeYaw(yaw float64) float64 {
-	for yaw < 0 {
+	yaw = math.Mod(yaw, 360)
+	if yaw < 0 {
 		yaw += 360
-	}
-	for yaw >= 360 {
-		yaw -= 360
 	}
 	return yaw
 }
 
-// Default tarkov.dev SVG imageBounds & coordinateRotation matching embedded web/maps/*.webp.
-var builtinMapBounds = map[string]MapBounds{
-	"ground-zero":       {Bounds: [2][2]float64{{249, -124}, {-99, 364}}, Rotation: 180},
-	"customs":           {Bounds: [2][2]float64{{698, -307}, {-372, 237}}, Rotation: 180},
-	"woods":             {Bounds: [2][2]float64{{646, -914}, {-761, 442}}, Rotation: 180},
-	"shoreline":         {Bounds: [2][2]float64{{504, -415}, {-1056, 618}}, Rotation: 180},
-	"interchange":       {Bounds: [2][2]float64{{598, -442}, {-433, 426}}, Rotation: 180},
-	"reserve":           {Bounds: [2][2]float64{{289, -274}, {-303, 272}}, Rotation: 180},
-	"lighthouse":        {Bounds: [2][2]float64{{515, -998}, {-545, 725}}, Rotation: 180},
-	"streets-of-tarkov": {Bounds: [2][2]float64{{323, -295}, {-280, 532}}, Rotation: 180},
-	"factory":           {Bounds: [2][2]float64{{77, -64.5}, {-65.5, 67.4}}, Rotation: 90},
-	"labs":              {Bounds: [2][2]float64{{-80, -477}, {-287, -193}}, Rotation: 270},
-	"terminal":          {Bounds: [2][2]float64{{463, -580}, {-433, 475}}, Rotation: 180},
-	"end-of-the-line":   {Bounds: [2][2]float64{{400, -400}, {-400, 400}}, Rotation: 180},
-}
+// The screenshot watcher and server use the same calibration as the catalog.
+var builtinMapBounds = func() map[string]MapBounds {
+	bounds := make(map[string]MapBounds)
+	for _, loc := range locations() {
+		if loc.Bounds != nil && loc.ID != "end-of-the-line" {
+			bounds[loc.ID] = *loc.Bounds
+		}
+	}
+	return bounds
+}()
 
 func defaultMapBounds(mapID string) *MapBounds {
 	if b, ok := builtinMapBounds[mapID]; ok {
-		cp := b
-		return &cp
+		return &b
 	}
 	return nil
 }
@@ -1257,8 +1382,13 @@ func defaultMapBounds(mapID string) *MapBounds {
 //	mapX = (rx - minRX) / (maxRX - minRX) * 100
 //	mapY = (1 - (rz - minRZ) / (maxRZ - minRZ)) * 100
 func worldToMapPercent(x, z float64, b MapBounds) (float64, float64, bool) {
-	rad := b.Rotation * math.Pi / 180.0
-	cos, sin := math.Cos(rad), math.Sin(rad)
+	if !validFloat(x) || !validFloat(z) {
+		return 0, 0, false
+	}
+	sin, cos := math.Sincos(b.Rotation * math.Pi / 180)
+	if math.Mod(b.Rotation, 90) == 0 {
+		sin, cos = math.Round(sin), math.Round(cos)
+	}
 	rot := func(px, pz float64) (float64, float64) {
 		return px*cos - pz*sin, px*sin + pz*cos
 	}
@@ -1273,15 +1403,8 @@ func worldToMapPercent(x, z float64, b MapBounds) (float64, float64, bool) {
 	rx, rz := rot(x, z)
 	mx := (rx - minRX) / dx * 100.0
 	my := (1.0 - (rz-minRZ)/dz) * 100.0
-	if mx < 0 {
-		mx = 0
-	} else if mx > 100 {
-		mx = 100
-	}
-	if my < 0 {
-		my = 0
-	} else if my > 100 {
-		my = 100
+	if !validCoord(mx) || !validCoord(my) {
+		return 0, 0, false
 	}
 	return mx, my, true
 }
@@ -1361,7 +1484,7 @@ func (s *server) SyncTarkovTracker(ctx context.Context, id, newToken string, doS
 		return true, 0, 0, State{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("User-Agent", "Shtab/2.1")
+	req.Header.Set("User-Agent", userAgent)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return true, 0, 0, State{}, errors.New("Не удалось подключиться к TarkovTracker")
@@ -1511,7 +1634,7 @@ func (s *server) fetchBSGStatus(ctx context.Context) (string, string, int64) {
 			cancel()
 			continue
 		}
-		req.Header.Set("User-Agent", "Shtab/2.1")
+		req.Header.Set("User-Agent", userAgent)
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
 			cancel()

@@ -18,8 +18,7 @@ let cultistCache = null;
 let statusCache = null;
 let seasonOpen = false;
 let highlightedExit = '';
-let modalPreserve = false;
-let modalDraftState = null;
+let draft;
 
 // Pass untrusted values only as text nodes or input values.
 function el(tag, cls, ...children) {
@@ -90,12 +89,12 @@ function form(save, submit, ...nodes) {
 }
 
 function show(title, ...nodes) {
-  const opts = (nodes.length && nodes[nodes.length - 1]?.__modalOpts) ? nodes.pop() : {};
-  modalPreserve = opts.preserve !== false;
+  const opts = nodes.at(-1)?.__modalOpts ? nodes.pop().__modalOpts : {};
+  draft = {raid: raid.number, map: raid.map, revision: state.revision, season: state.seasonId};
   modal.classList.toggle('wide', !!opts.wide);
   $('modal-title').textContent = title;
   $('modal-drift').hidden = true;
-  $('contents').replaceChildren(...nodes);
+  $('contents').replaceChildren(...nodes.filter(Boolean));
   $('modal-error').hidden = true;
   if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
@@ -107,7 +106,7 @@ modal.addEventListener('close', () => {
     $('contents').replaceChildren();
     $('modal-drift').hidden = true;
     modal.classList.remove('wide');
-    modalDraftState = null;
+    draft = null;
   }
 });
 
@@ -165,16 +164,22 @@ async function api(path, body, signal, methodOverride) {
   return data;
 }
 
-// Single action: only destructive ops ('next','map') send strict revision.
-// Concurrent player actions NEVER get rejected or wipe open modal drafts!
-async function act(kind, details = {}, opts = {}) {
+function act(kind, details = {}, opts = {}) {
+  return actBatch([{kind, ...details}], opts);
+}
+
+async function actBatch(actions, opts = {}) {
+  if (!actions.length) return;
   if (changing) return fail(new Error('Дождитесь завершения предыдущего действия.'));
+  const source = modal.open ? draft : null;
+  if (source && (source.season !== state.seasonId || source.map !== raid.map || source.raid !== raid.number)) {
+    return fail(new Error('Карта или рейд изменились. Откройте действие заново.'));
+  }
   changing = true;
-  const payload = {kind, raid: raid.number, ...details};
-  if (kind === 'next' || kind === 'map') payload.revision = state.revision;
+  const stamped = actions.map(a => ({raid: raid.number, revision: source?.revision ?? state.revision, ...a}));
   try {
-    const result = await api('action', payload);
-    if (!opts.keepModal) modal.close();
+    const result = stamped.length === 1 ? await api('action', stamped[0]) : await api('actions', {actions: stamped});
+    if (source && source === draft && !opts.keepModal) modal.close();
     if (result) apply(result);
     if (opts.toast) notify(opts.toast);
     return result;
@@ -191,30 +196,6 @@ async function act(kind, details = {}, opts = {}) {
   }
 }
 
-// Atomic batch actions via POST /api/actions (fallback to sequential if needed)
-async function actBatch(actions, opts = {}) {
-  if (!actions?.length) return null;
-  if (changing) return fail(new Error('Дождитесь завершения предыдущего действия.'));
-  changing = true;
-  const stamped = actions.map(a => ({raid: raid.number, ...a}));
-  try {
-    const result = await api('actions', {actions: stamped});
-    if (!opts.keepModal) modal.close();
-    if (result) apply(result);
-    if (opts.toast) notify(opts.toast);
-    return result;
-  } catch (err) {
-    if (err.status === 409) {
-      const current = await api('state').catch(() => null);
-      if (current) apply(current);
-    }
-    fail(err);
-    return null;
-  } finally {
-    changing = false;
-  }
-}
-
 function apply(next) {
   if (!next) return;
   if (state && next.me !== state.me) { location.reload(); return; }
@@ -224,7 +205,10 @@ function apply(next) {
     next.ai === state.ai &&
     next.season === state.season &&
     next.seasonId === state.seasonId &&
-    JSON.stringify(next.positions || {}) === JSON.stringify(state.positions || {});
+    next.hasMultiInvite === state.hasMultiInvite &&
+    next.admin === state.admin &&
+    next.players.every((p, i) => p.radioOnline === state.players[i]?.radioOnline && p.trackerLinked === state.players[i]?.trackerLinked) &&
+    JSON.stringify(next.positions) === JSON.stringify(state.positions);
   if (unchanged) return;
 
   // NEVER close an open modal or wipe user-typed draft on teammate background updates!
@@ -233,6 +217,13 @@ function apply(next) {
   }
 
   const refresh = state && (state.season !== next.season || state.seasonId !== next.seasonId);
+  const refreshLoot = quickSearch.open && state && next.revision !== state.revision &&
+    (next.players.length !== state.players.length || next.players.some((p, i) => {
+      const old = state.players[i];
+      return p.id !== old.id || p.name !== old.name || p.modifierFlags?.firPouch !== old.modifierFlags?.firPouch ||
+        JSON.stringify(p.needs) !== JSON.stringify(old.needs) ||
+        (p.id === next.me && JSON.stringify(p.tasks) !== JSON.stringify(old.tasks));
+    }));
   state = next;
   if (refresh) {
     api('catalog').then(updated => {
@@ -250,15 +241,12 @@ function apply(next) {
     $('avatar').textContent = initial(me);
   }
   render();
+  if (refreshLoot && $('qs-input').value.trim().length >= 2) runQuickSearch($('qs-input').value);
 }
 
 function indexCatalog() {
   maps = new Map((catalog.maps || []).map(m => [m.id, m]));
-  // Ensure 12th map End of the Line is present cleanly if backend omits image
-  if (maps.has('end-of-the-line')) {
-    const eotl = maps.get('end-of-the-line');
-    if (!eotl.image) eotl.image = '/maps/end-of-the-line.svg';
-  }
+  modifiersCatalog = cultistCache = null;
   guides = new Map((catalog.guides || []).map(g => [g.id, g]));
 }
 
@@ -306,21 +294,24 @@ async function refreshBsgStatus() {
     const lbl = $('bsg-label');
     const raw = String(st.bsgStatus || '').toLowerCase();
     dot.className = 'dot';
-    if (raw === 'ok' || raw.includes('stable') || raw.includes('online') || raw === '0') {
+    if (['ok', 'stable', 'online', '0'].includes(raw)) {
       lbl.textContent = 'BSG OK';
-    } else if (raw.includes('update') || raw.includes('maint') || raw.includes('warn') || raw.includes('unstable') || raw === '1' || raw === '2') {
+    } else if (['updating', 'maintenance', 'warn', 'unstable', '1', '2'].includes(raw)) {
       dot.classList.add('warn');
-      lbl.textContent = raw.includes('unstable') || raw === '2' ? 'BSG WARN' : 'BSG UPD';
-    } else if (raw.includes('down') || raw.includes('err') || raw === '3') {
+      lbl.textContent = raw === 'unstable' || raw === '2' ? 'BSG !' : 'Обновление';
+    } else if (['offline', 'down', 'error', '3'].includes(raw)) {
       dot.classList.add('bad');
-      lbl.textContent = 'BSG DOWN';
+      lbl.textContent = 'BSG недоступен';
     } else {
       dot.classList.add('off');
       lbl.textContent = 'EFT';
     }
     $('bsg-status').title = `${st.bsgMessage || 'Статус BSG'} · Каталог: ${st.catalogMode || 'local'} (${st.catalogRows || 0})`;
   } catch {
+    statusCache = null;
     $('bsg-dot').className = 'dot off';
+    $('bsg-label').textContent = 'BSG ?';
+    $('bsg-status').title = 'Статус временно недоступен';
   }
 }
 
@@ -328,7 +319,7 @@ $('bsg-status').onclick = async () => {
   await refreshBsgStatus();
   const st = statusCache || {};
   const lines = stack(
-    el('div', 'callout ' + (String(st.bsgStatus || '').toLowerCase().includes('ok') ? 'olive' : 'ochre'),
+    el('div', 'callout ' + (st.bsgStatus === 'online' ? 'olive' : 'ochre'),
       `Серверы EFT: ${st.bsgStatus || 'неизвестно'}${st.bsgMessage ? ' — ' + st.bsgMessage : ''}`),
     text(`Каталог: ${st.catalogMode || 'local'} · записей: ${st.catalogRows ?? 0}`, 'mono'),
     text(st.season || state?.season || 'Локальные памятки'),
@@ -401,7 +392,19 @@ function bootError(err) {
 
 async function boot() {
   try {
-    // 1. Check /api/me first — NEVER triggers 401 console error!
+    // Telegram provides signed initData in the fragment, even without the SDK.
+    // Remove credentials before any request, including when a session exists.
+    const url = new URL(location.href);
+    const hash = new URLSearchParams(url.hash.slice(1));
+    const tgInit = window.Telegram?.WebApp?.initData || hash.get('tgWebAppData');
+    const magicCode = (hash.get('code') || url.searchParams.get('code'))?.trim();
+    if (magicCode || tgInit) {
+      url.searchParams.delete('code');
+      hash.delete('code');
+      hash.delete('tgWebAppData');
+      url.hash = hash.toString();
+      history.replaceState(null, '', url);
+    }
     const info = await api('me');
     if (info?.botUsername) botUsername = info.botUsername;
     if (info?.authenticated && info.state) {
@@ -409,13 +412,7 @@ async function boot() {
       return;
     }
 
-    // 2. Magic ?code=... auto-login (immediately scrub URL with replaceState)
-    const params = new URLSearchParams(location.search);
-    const magicCode = params.get('code')?.trim();
     if (magicCode) {
-      params.delete('code');
-      const cleanUrl = location.pathname + (params.toString() ? '?' + params.toString() : '') + location.hash;
-      history.replaceState(null, '', cleanUrl);
       try {
         const result = await api('login', {code: magicCode, name: ''});
         if (result) {
@@ -430,15 +427,12 @@ async function boot() {
       }
     }
 
-    // 3. Telegram Mini App auto-login via initData HMAC-SHA256
-    const tgInit = window.Telegram?.WebApp?.initData;
-    if (tgInit && info?.telegramMiniApp !== false) {
-      $('login').hidden = false;
-      $('boot').hidden = true;
+    if (tgInit && info?.telegramMiniApp) {
+      await start(null);
       $('tg-auto-note').hidden = false;
       try {
-        window.Telegram.WebApp.ready?.();
-        window.Telegram.WebApp.expand?.();
+        window.Telegram?.WebApp?.ready?.();
+        window.Telegram?.WebApp?.expand?.();
         const result = await api('auth/telegram', {initData: tgInit});
         if (result) {
           await start(result);
@@ -520,8 +514,7 @@ function switchPanel(next) {
 }
 for (const b of document.querySelectorAll('[data-panel]')) b.onclick = () => switchPanel(b.dataset.panel);
 
-// Ctrl+K Quick-Search Drawer ("Брать?") — stays right over the map!
-let qsToken = 0;
+let qsToken = 0, qsTimer;
 function openQuickSearch(prefill = '') {
   if (!state) return;
   if (!quickSearch.open) quickSearch.showModal();
@@ -531,31 +524,31 @@ function openQuickSearch(prefill = '') {
   inp.select();
   const totalNeeds = state.players.reduce((acc, p) => acc + (p.needs?.length || 0), 0);
   $('qs-squad-hint').textContent = `Активных нужд отряда: ${totalNeeds} · Введите название предмета, патрона или квеста (RU/EN).`;
-  if (prefill) runQuickSearch(prefill);
+  if (inp.value) runQuickSearch(inp.value);
 }
 async function runQuickSearch(term) {
   const q = term.trim();
   const box = $('qs-results');
-  if (!q) { box.replaceChildren(); return; }
+  clearTimeout(qsTimer);
   const tok = ++qsToken;
+  if (!q) { box.replaceChildren(); return; }
   box.replaceChildren(text('Поиск по отряду и каталогу…', 'muted'));
   try {
     const hits = await api(`search?q=${encodeURIComponent(q)}`);
     if (tok !== qsToken) return;
     box.replaceChildren();
-    if (q.length <= 64) {
-      box.append(row(
-        button(`+ В мой лут (FIR): ${q}`, 'plus', () => { quickSearch.close(); needForm(null, q, true); }, 'ochre-btn'),
-        button(`+ В мой лут: ${q}`, 'plus', () => { quickSearch.close(); needForm(null, q, false); }),
-      ));
-    }
+    const wanted = hits?.filter(hit => !hit.url && hit.title.includes(' → ')) || [];
+    $('qs-squad-hint').textContent = wanted.length
+      ? 'Нужно отряду. Проверьте количество и отметку FIR.'
+      : 'В списках отряда совпадений нет. Проверьте квесты и убежище.';
+    if (q.length <= 64) box.append(button('Добавить в мой список', 'plus', () => { quickSearch.close(); needForm(null, q); }, 'link'));
     if (!hits?.length) {
       box.append(text('Совпадений нет. Попробуйте короткое название или EN.', 'muted'));
       return;
     }
     for (const hit of hits.slice(0, 12)) {
       const guide = catalog.guides?.find(g => g.title === hit.title && g.url === hit.url);
-      const isSquadNeed = hit.title.includes(' → ');
+      const isSquadNeed = wanted.includes(hit);
       const card = el('article', 'panel',
         row(el('h3', '', hit.title), isSquadNeed && badge('НУЖНО ОТРЯДУ', 'caution')),
         text(hit.text, 'prose'),
@@ -569,10 +562,24 @@ async function runQuickSearch(term) {
 }
 $('open-quick-search').onclick = () => openQuickSearch();
 $('qs-close').onclick = () => quickSearch.close();
+$('qs-input').oninput = e => {
+  const q = e.target.value.trim();
+  clearTimeout(qsTimer);
+  qsToken++;
+  $('qs-results').replaceChildren();
+  $('qs-squad-hint').textContent = q.length < 2 ? 'Введите хотя бы два символа.' : '';
+  if (q.length >= 2) qsTimer = setTimeout(() => runQuickSearch(q), 230);
+};
+quickSearch.onclose = () => { clearTimeout(qsTimer); qsToken++; };
 $('qs-form').onsubmit = e => { e.preventDefault(); runQuickSearch($('qs-input').value); };
 document.addEventListener('keydown', e => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-    if (!state) return;
+  if (e.key === 'Escape' && quickSearch.open) {
+    e.preventDefault();
+    quickSearch.close();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyK' || e.key.toLowerCase() === 'k')) {
+    if (!state || modal.open) return;
     e.preventDefault();
     if (quickSearch.open) quickSearch.close();
     else openQuickSearch();
@@ -681,67 +688,69 @@ async function openAccessModal(kind, multi = false) {
     const body = kind === 'invite' ? {multi} : {};
     const res = await api(kind, body);
     const code = res.code;
-    const magicUrl = `${location.origin}/?code=${encodeURIComponent(code)}`;
-    const tgCmd = `/start ${code}`;
+    const origin = res.portalUrl?.startsWith('https://') ? res.portalUrl : location.origin;
+    const magicUrl = `${origin}/#code=${encodeURIComponent(code)}`;
     const nodes = [
       el('div', 'callout ' + (multi ? 'ochre' : 'untar'),
         kind === 'pair'
-          ? 'Личный одноразовый код (10 мин). Никому не передавайте.'
-          : multi
-            ? 'Многоразовая ссылка приглашения отряда. Можно отозвать в любой момент.'
-            : 'Одноразовое приглашение для одного бойца (10 мин).'),
-      small('Магическая ссылка (открыл — сразу вошёл):'),
-      copyCode('Копировать ссылку входа', magicUrl),
-      small('Код для ручного ввода:'),
-      copyCode('Копировать код', code),
-      small(`Для привязки Telegram отправьте в личку @${botUsername}:`),
-      copyCode('Копировать команду Telegram', tgCmd),
+          ? 'Одноразовый вход на другом устройстве. Никому не передавайте ссылку. Действует 10 минут.'
+          : multi ? 'Ссылка для своих на 7 дней. Каждый, у кого она есть, сможет войти в отряд.'
+            : 'Приглашение для одного бойца на 10 минут. Отправьте только одну из ссылок.'),
+      kind === 'invite' && copyCode('Пригласить через Telegram', botLink(code)),
+      copyCode(kind === 'invite' ? 'Ссылка без Telegram' : 'Копировать ссылку входа', magicUrl),
+      el('details', '', el('summary', '', 'Ввести код вручную'), copyCode('Копировать код', code)),
     ];
     if (kind === 'invite' && multi && state.admin) {
-      nodes.push(button('Отозвать многоразовый инвайт', 'cross', async () => {
-        try {
-          await api('invite', undefined, undefined, 'DELETE');
-          notify('Инвайт отряда отозван');
-          modal.close();
-        } catch (err) { fail(err); }
-      }, 'danger'));
+      nodes.push(revokeInvitesButton());
     }
     show(kind === 'pair' ? 'ЛИЧНЫЙ КОД ВХОДА' : (multi ? 'ОБЩИЙ ИНВАЙТ ОТРЯДА' : 'ПРИГЛАШЕНИЕ БОЙЦА'), ...nodes);
   } catch (err) { fail(err); }
 }
 
-async function openRadioPairing() {
-  const nodes = [
-    el('div', 'callout olive',
-      '100% безопасно для BattlEye: eft-radio.exe только читает текстовые логи EFT, имена скриншотов PrtScn (координаты GPS) и глобальные хоткеи Ctrl+Alt+1..5. Без оверлеев и чтения памяти.'),
-    small(`Текущий статус вашего радио: ${me.radioOnline ? 'ПОДКЛЮЧЕНО' : 'не в сети'}`),
-    row(
-      button('Выдать / обновить токен Radio', 'radio', async () => {
-        try {
-          const {token, portalUrl} = await api('radio/token', {});
-          const url = portalUrl || location.origin;
-          const psCmd = `.\\deploy\\bridge.ps1 -PortalUrl "${url}" -Token "${token}"`;
-          const exeCmd = `.\\eft-radio.exe radio --portal "${url}" --token "${token}"`;
-          show('EFT-RADIO // ГОТОВО К ЗАПУСКУ',
-            el('div', 'callout untar', 'Токен показан один раз. Запустите команду ниже в PowerShell на игровом ПК:'),
-            small('Автозапуск через скрипт (Windows):'),
-            copyCode('Копировать команду PowerShell', psCmd),
-            small('Или прямой запуск бинарника:'),
-            copyCode('Копировать команду eft-radio.exe', exeCmd),
-            small('Хоткеи в игре: Ctrl+Alt+1 Машина уехала · 2 ООН враждебна · 3 Погиб · 4 Точка сбора · 5 План Б · PrtScn = GPS на карту.'),
-          );
-        } catch (err) { fail(err); }
-      }, 'primary'),
-      button('Отозвать мой токен', 'cross', async () => {
-        try {
-          await api('radio/token', undefined, undefined, 'DELETE');
-          notify('Токен eft-radio отозван');
-          modal.close();
-        } catch (err) { fail(err); }
-      }, 'danger')
-    ),
-  ];
-  show('EFT-RADIO // АВТОМАТИКА И GPS', ...nodes);
+function revokeInvitesButton() {
+  return button('Отозвать все приглашения', 'cross', () => confirmAction('Отозвать приглашения?',
+    'Все неиспользованные приглашения и общие ссылки перестанут работать. Состав отряда не изменится.', async () => {
+      try {
+        await api('invite', undefined, undefined, 'DELETE');
+        modal.close();
+        notify('Приглашения отозваны');
+        apply(await api('state'));
+      } catch (err) { fail(err); }
+    }, 'Отозвать', 'danger'), 'danger');
+}
+
+function openRadioPairing() {
+  const download = () => external('https://github.com/bobberdolle1/EFT-Helper/releases/latest/download/eft-radio-windows.zip', 'Скачать рацию для Windows');
+  show('РАЦИЯ НА ИГРОВОМ ПК',
+    text(me.radioOnline ? 'Рация подключена' : 'Рация не в сети', me.radioOnline ? 'good' : 'muted'),
+    text('Рация читает логи EFT и имена снимков. Нажмите PrtScn в игре, чтобы поделиться последней позицией с отрядом. Это не непрерывное слежение.'),
+    small('Ctrl+Alt+1 — машина уехала · 2 — ООН враждебна · 3 — погиб · 4 — сбор · 5 — план Б.'),
+    small('Без доступа к памяти игры и оверлеев. Это сторонняя программа, не гарантия одобрения BattlEye.'),
+    download(),
+    button('Подключить ПК · заменить старый токен', 'radio', async () => {
+      try {
+        const {token, portalUrl} = await api('radio/token', {});
+        const url = new URL(portalUrl || location.origin);
+        if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Проверьте адрес портала');
+        const cmd = `powershell -NoProfile -ExecutionPolicy Bypass -File .\\bridge.ps1 -PortalUrl '${url.origin}'`;
+        show('ПОДКЛЮЧЕНИЕ РАЦИИ',
+          download(),
+          text('1. Распакуйте архив. Откройте Терминал в этой папке и выполните команду:'),
+          copyCode('Копировать команду', cmd),
+          text('2. Вставьте токен по запросу и нажмите Enter. Ввод скрыт.'),
+          copyCode('Копировать личный токен', token),
+          small('Токен виден только сейчас. Не отправляйте его друзьям. Если адрес временного туннеля изменится, настройте рацию заново.')
+        );
+      } catch (err) { fail(err); }
+    }, 'primary'),
+    button('Отозвать мой токен', 'cross', async () => {
+      try {
+        await api('radio/token', undefined, undefined, 'DELETE');
+        modal.close();
+        notify('Токен рации отозван');
+      } catch (err) { fail(err); }
+    }, 'danger')
+  );
 }
 
 function openTrackerSync() {
@@ -788,10 +797,15 @@ function openAdminPanel() {
   for (const p of state.players) {
     const controls = row();
     if (p.id !== me.id) {
+      const update = async (kind, fields) => {
+        if (await act(kind, {target: p.id, ...fields}, {keepModal: true})) openAdminPanel();
+      };
+      controls.append(button(p.joined ? 'Убрать с рейда' : 'Добавить в рейд', null, () => update('join', {on: !p.joined})));
+      if (raid.active && p.joined) controls.append(
+        button('Погиб', 'skull', () => update('status', {value: 'dead'}), 'danger'),
+        button('Вышел', 'check', () => update('status', {value: 'out'}), 'checked')
+      );
       controls.append(
-        button(p.joined ? 'Убрать с рейда' : 'Добавить в рейд', null, () => act('join', {target: p.id, on: !p.joined}, {keepModal: true})),
-        raid.active && p.joined && button('Погиб', 'skull', () => act('status', {target: p.id, value: 'dead'}, {keepModal: true}), 'danger'),
-        raid.active && p.joined && button('Вышел', 'check', () => act('status', {target: p.id, value: 'out'}, {keepModal: true}), 'checked'),
         button('Кик', 'cross', () => confirmAction(`Исключить ${p.name}?`, 'Игрок потеряет доступ к штабу и его сессии будут отозваны.', async () => {
           try {
             const st = await api('admin/kick', {playerId: p.id});
@@ -820,7 +834,8 @@ function openAdminPanel() {
         } catch (err) { fail(err); }
       }),
       button('Инвайт (1 боец)', 'team', () => openAccessModal('invite', false)),
-      button(state.hasMultiInvite ? 'Общий инвайт (активен)' : 'Общий инвайт отряда', 'team', () => openAccessModal('invite', true), state.hasMultiInvite ? 'ochre-btn' : ''),
+      button('Создать общую ссылку', 'team', () => openAccessModal('invite', true)),
+      revokeInvitesButton(),
     ),
     row(
       button('Сбросить все веб-сессии', 'shield', () => confirmAction('Сбросить все сессии?', 'Всем бойцам придётся войти заново через /web или Telegram Mini App.', async () => {
@@ -855,7 +870,7 @@ function profile() {
   const actions = stack(
     button('Сменить позывной', 'edit', () => edit('name', 'Позывной', me.name, 32)),
     button('EFT-Radio · GPS и хоткеи', 'radio', openRadioPairing, 'untar-btn'),
-    button('Модификаторы UNTAR (56 перков)', 'sliders', openModifiersBuilder),
+    button('Модификаторы UNTAR', 'sliders', openModifiersBuilder),
     button('TarkovTracker v2 синхронизация', 'refresh', openTrackerSync),
     button('Личный код / ссылка входа', 'key', () => openAccessModal('pair', false)),
   );
@@ -883,72 +898,13 @@ async function loadModifiersCatalog() {
       return modifiersCatalog;
     }
   } catch {}
-  // Full 56-perk Season 2 UNTAR Control fallback (aligned with tarkovhideout.com/season-2 hyphenated IDs)
-  modifiersCatalog = [
-    // 31 Positive (-1 to -8 pts)
-    {id: 'lockpicker', name: 'Взломщик (Lockpicker)', nameEn: 'Lockpicker', points: -1, category: 'positive', summary: 'Взлом навесных замков мультитулом Leatherman.', flag: 'lockpicker'},
-    {id: 'introvert', name: 'Интроверт (Introvert)', nameEn: 'Introvert', points: -1, category: 'positive', summary: '+30% опыта навыков в соло.', conflicts: ['extrovert', 'average', 'incompetent'], flag: 'introvert'},
-    {id: 'tap-rack-roll', name: 'Tap, Rack, Roll', nameEn: 'Tap, Rack, Roll', points: -1, category: 'positive', summary: 'Устранение неполадок 40, без осмотра оружия.', conflicts: ['average']},
-    {id: 'juice-time', name: 'Время сока (Juice Time)', nameEn: 'Juice Time', points: -1, category: 'positive', summary: 'Соки дают обезболивающий эффект на 240с.'},
-    {id: 'diet', name: 'Диета (Diet)', nameEn: 'Diet', points: -1, category: 'positive', summary: '−50% расход еды и воды.'},
-    {id: 'lucky', name: 'Везунчик (Lucky)', nameEn: 'Lucky', points: -1, category: 'positive', summary: 'Повышенная удача.', conflicts: ['unlucky']},
-    {id: 'enhanced-secure-container', name: 'Улучшенный подсумок (Epsilon X)', nameEn: 'Enhanced Secure Container', points: -2, category: 'positive', summary: 'Epsilon X сохраняет FIR в подсумке после гибели!', conflicts: ['broken-secure-container', 'zero-to-hero'], flag: 'firPouch'},
-    {id: 'fast-crafting', name: 'Быстрый крафт (Fast Crafting)', nameEn: 'Fast Crafting', points: -2, category: 'positive', summary: 'Крафтинг 40 +100% XP.', conflicts: ['average']},
-    {id: 'refs-builders', name: 'Строители Рефа (Ref\'s Builders)', nameEn: 'Ref\'s Builders', points: -2, category: 'positive', summary: 'Улучшение Убежища за GP и медали Lega.', conflicts: ['advanced-hideout']},
-    {id: 'kleptomaniac', name: 'Клептоман (Kleptomaniac)', nameEn: 'Kleptomaniac', points: -2, category: 'positive', summary: 'Поиск 40 +100% XP.', conflicts: ['average', 'three-fingered', 'shaky-aim']},
-    {id: 'friends-extract', name: 'Дружеский выход (Friend\'s Extract)', nameEn: 'Friend\'s Extract', points: -2, category: 'positive', summary: '+1 дополнительный выход Диких для ЧВК!'},
-    {id: 'heavyweight', name: 'Тяжеловес (Heavyweight)', nameEn: 'Heavyweight', points: -2, category: 'positive', summary: '−5% скорость, +30 кг переносимого веса.', conflicts: ['sprinter']},
-    {id: 'sailors-nostalgia', name: 'Ностальгия моряка', nameEn: 'Sailor\'s Nostalgia', points: -2, category: 'positive', summary: 'Консервы дают +1 HP реген на 600с.'},
-    {id: 'street-tax', name: 'Уличный налог (Street Tax)', nameEn: 'Street Tax', points: -2, category: 'positive', summary: 'Еженедельная дань от Диких.'},
-    {id: 'the-tarkov-shooter', name: 'Тарковский стрелок', nameEn: 'The Tarkov Shooter', points: -2, category: 'positive', summary: 'Болтовые винтовки ур. 51.', conflicts: ['average', 'shaky-aim']},
-    {id: 'hypodipsia', name: 'Гиподипсия', nameEn: 'Hypodipsia', points: -2, category: 'positive', summary: '−50% расход гидратации.', conflicts: ['polydipsia']},
-    {id: 'polyphagia', name: 'Полифагия', nameEn: 'Polyphagia', points: -2, category: 'positive', summary: '−45% расход энергии.', conflicts: ['youth', 'chronic-fatigue-syndrome']},
-    {id: 'sturdy-bones', name: 'Крепкие кости (Sturdy Bones)', nameEn: 'Sturdy Bones', points: -2, category: 'positive', summary: '−50% шанс перелома, −30% урон от падения.', conflicts: ['osteoporosis']},
-    {id: 'peacekeepers-insurance', name: 'Страховка Миротворца', nameEn: 'Peacekeeper\'s Insurance', points: -4, category: 'positive', summary: 'Страховка за Евро вопреки глобальному No Insurance.', flag: 'pkInsurance'},
-    {id: 'safecracker', name: 'Медвежатник (Safecracker)', nameEn: 'Safecracker', points: -4, category: 'positive', summary: '50% шанс не потратить прочность ключа/карты.', flag: 'safecracker'},
-    {id: 'cold-blooded', name: 'Хладнокровный (Cold-Blooded)', nameEn: 'Cold-Blooded', points: -4, category: 'positive', summary: 'Хуже заметен в тепловизорах.'},
-    {id: 'advanced-hideout', name: 'Продвинутое Убежище', nameEn: 'Advanced Hideout', points: -4, category: 'positive', summary: 'Предпостроенные модули (Биткоин/Спортзал/Ящик Диких).', conflicts: ['refs-builders']},
-    {id: 'bushborne', name: 'Дитя кустов (Bushborne)', nameEn: 'Bushborne', points: -4, category: 'positive', summary: '−75% шума в кустах, без замедления.'},
-    {id: 'sprinter', name: 'Спринтер (Sprinter)', nameEn: 'Sprinter', points: -4, category: 'positive', summary: '+15% скорость спринта.', conflicts: ['third-leg', 'marathon-runner', 'heavyweight']},
-    {id: 'prodigy', name: 'Вундеркинд (Prodigy)', nameEn: 'Prodigy', points: -4, category: 'positive', summary: '+20% опыт навыков.', conflicts: ['average', 'incompetent']},
-    {id: 'marathon-runner', name: 'Марафонец (Marathon Runner)', nameEn: 'Marathon Runner', points: -5, category: 'positive', summary: '−25% расход выносливости.', conflicts: ['sprinter']},
-    {id: 'youth', name: 'Молодость (Youth)', nameEn: 'Youth', points: -6, category: 'positive', summary: '−20% расход энергии, +25 стамины.', conflicts: ['polyphagia', 'chronic-fatigue-syndrome', 'exhaustion']},
-    {id: 'hercules', name: 'Геркулес (Hercules)', nameEn: 'Hercules', points: -6, category: 'positive', summary: 'Сила и Выносливость сразу ур. 20.', conflicts: ['average']},
-    {id: 'thrombophilia', name: 'Тромбофилия', nameEn: 'Thrombophilia', points: -6, category: 'positive', summary: '−100% шанс кровотечения.', conflicts: ['hemophilia', 'coagulopathy']},
-    {id: 'average', name: 'Середнячок (Average)', nameEn: 'Average', points: -8, category: 'positive', summary: 'Все навыки зафиксированы на ур. 30.', conflicts: ['prodigy', 'hercules', 'the-tarkov-shooter', 'incompetent', 'tap-rack-roll', 'fast-crafting', 'kleptomaniac', 'introvert', 'extrovert']},
-    {id: 'kappa-protocol', name: 'Протокол Каппа (Kappa Protocol)', nameEn: 'Kappa Protocol', points: -8, category: 'positive', summary: 'Старт с контейнером Каппа.', conflicts: ['zero-to-hero']},
-    // 25 Negative (+1 to +8 pts)
-    {id: 'well-that-hurt', name: 'Было больно (Well, That Hurt)', nameEn: 'Well, That Hurt', points: 1, category: 'negative', summary: '+33% расход аптечек.'},
-    {id: 'polydipsia', name: 'Полидипсия', nameEn: 'Polydipsia', points: 1, category: 'negative', summary: '+25% расход воды.', conflicts: ['hypodipsia']},
-    {id: 'chronic-fatigue-syndrome', name: 'Хроническая усталость', nameEn: 'Chronic Fatigue Syndrome', points: 1, category: 'negative', summary: '+20% расход энергии.', conflicts: ['polyphagia', 'youth']},
-    {id: 'third-leg', name: 'Третья нога (Third Leg)', nameEn: 'Third Leg', points: 1, category: 'negative', summary: '−2% скорость, −5% цены у Терапевта.', conflicts: ['sprinter', 'personality-vacuum']},
-    {id: 'unlucky', name: 'Невезучий (Unlucky)', nameEn: 'Unlucky', points: 1, category: 'negative', summary: 'Пониженная удача.', conflicts: ['lucky']},
-    {id: 'schizo', name: 'Шизофрения (Schizo)', nameEn: 'Schizo', points: 2, category: 'negative', summary: 'Фантомные звуки в рейде.'},
-    {id: 'no-repairs', name: 'Без ремонта (No Repairs)', nameEn: 'No Repairs', points: 2, category: 'negative', summary: 'Нельзя ремонтировать снаряжение у торговцев.', flag: 'noRepairs'},
-    {id: 'loose-tongue', name: 'Болтливый (Loose Tongue)', nameEn: 'Loose Tongue', points: 2, category: 'negative', summary: 'Случайные реплики персонажа.'},
-    {id: 'three-fingered', name: 'Трёхпалый (Three-Fingered)', nameEn: 'Three-Fingered', points: 2, category: 'negative', summary: '15% шанс уронить магазин при перезарядке.', conflicts: ['kleptomaniac']},
-    {id: 'no-love-from-fence', name: 'Немилость Скупщика', nameEn: 'No Love From Fence', points: 2, category: 'negative', summary: '−7.0 репутации Скупщика.', flag: 'fenceDisapproves'},
-    {id: 'zero-to-hero', name: 'Из грязи в князи (Zero to Hero)', nameEn: 'Zero to Hero', points: 2, category: 'negative', summary: 'Пустой стартовый схрон.', conflicts: ['kappa-protocol', 'enhanced-secure-container']},
-    {id: 'hemophilia', name: 'Гемофилия', nameEn: 'Hemophilia', points: 2, category: 'negative', summary: '+70% шанс кровотечения.', conflicts: ['thrombophilia']},
-    {id: 'osteoporosis', name: 'Остеопороз', nameEn: 'Osteoporosis', points: 2, category: 'negative', summary: '+50% шанс перелома и урона от падения.', conflicts: ['sturdy-bones']},
-    {id: 'dr-jekyll', name: 'Доктор Джекил (Dr. Jekyll)', nameEn: 'Dr. Jekyll', points: 2, category: 'negative', summary: 'Свежая рана держится весь рейд.'},
-    {id: 'allergic', name: 'Аллергик (Allergic)', nameEn: 'Allergic', points: 2, category: 'negative', summary: 'Аллергия на 4 случайных медикамента/продукта.'},
-    {id: 'extrovert', name: 'Экстраверт (Extrovert)', nameEn: 'Extrovert', points: 3, category: 'negative', summary: '−30% опыта навыков в соло.', conflicts: ['introvert', 'average'], flag: 'extrovert'},
-    {id: 'shaky-aim', name: 'Дрожащие руки (Shaky Aim)', nameEn: 'Shaky Aim', points: 3, category: 'negative', summary: '>3с в прицеле = тремор, боль, туннельное зрение.', conflicts: ['kleptomaniac', 'the-tarkov-shooter']},
-    {id: 'no-scav-runs', name: 'Без рейдов за Дикого', nameEn: 'No Scav Runs', points: 3, category: 'negative', summary: 'Рейды за Дикого заблокированы.', flag: 'noScav'},
-    {id: 'coagulopathy', name: 'Коагулопатия', nameEn: 'Coagulopathy', points: 3, category: 'negative', summary: 'Все кровотечения — тяжёлые.', conflicts: ['thrombophilia']},
-    {id: 'deadline', name: 'Дедлайн 30 дней (Deadline)', nameEn: 'Deadline', points: 4, category: 'negative', summary: '30 дней на завершение концовки до принудительного сброса.'},
-    {id: 'exhaustion', name: 'Истощение (Exhaustion)', nameEn: 'Exhaustion', points: 5, category: 'negative', summary: '−20 выносливости рук и ног.', conflicts: ['youth']},
-    {id: 'personality-vacuum', name: 'Вакуум личности', nameEn: 'Personality Vacuum', points: 6, category: 'negative', summary: '+50% цены у торговцев, нет XP Харизмы.', conflicts: ['third-leg']},
-    {id: 'broken-secure-container', name: 'Сломанный подсумок', nameEn: 'Broken Secure Container', points: 6, category: 'negative', summary: 'В подсумок влезают только деньги/ключи/жетоны/стимуляторы/доксы.', conflicts: ['enhanced-secure-container'], flag: 'brokenPouch'},
-    {id: 'incompetent', name: 'Некомпетентный (Incompetent)', nameEn: 'Incompetent', points: 8, category: 'negative', summary: '−100% прокачки навыков.', conflicts: ['average', 'prodigy', 'introvert']},
-    {id: 'no-flea-market', name: 'Без Барахолки (No Flea Market)', nameEn: 'No Flea Market', points: 8, category: 'negative', summary: 'Барахолка навсегда закрыта даже после Peace Market.', flag: 'noFlea'},
-  ];
-  return modifiersCatalog;
+  fail(new Error('Не удалось получить модификаторы. Проверьте связь со штабом.'));
+  return null;
 }
 
 async function openModifiersBuilder() {
   const list = await loadModifiersCatalog();
+  if (!list) return;
   const selected = new Set(me.modifiers || []);
   let filterText = '';
   let filterCat = 'all';
@@ -981,7 +937,7 @@ async function openModifiersBuilder() {
     gaugePoints.classList.toggle('negative', pts < 0);
     gaugeHint.textContent = pts < 0
       ? 'Отрицательный баланс — добавьте негативные модификаторы до ≥ 0.'
-      : `Выбрано: ${selected.size} · Баланс валиден для создания персонажа.`;
+      : `Выбрано: ${selected.size}. Сверьте очки и условия в клиенте.`;
 
     const q = filterText.trim().toLowerCase();
     const filtered = list.filter(m => {
@@ -1058,11 +1014,12 @@ function selectMap() {
   const choices = catalog.maps.map(map => {
     const selected = map.id === raid.map;
     const rec = recId && map.id === recId && !selected;
-    const b = button(rec ? `${map.name} ★` : map.name, selected ? 'check' : 'map', () => act('map', {value: map.id}), rec ? 'checked' : '');
+    const name = map.image ? map.name : `${map.name} · без схемы`;
+    const b = button(rec ? `${name} · по задачам` : name, selected ? 'check' : 'map', () => act('map', {value: map.id}), rec ? 'checked' : '');
     b.disabled = selected;
     return b;
   });
-  show('ЛОКАЦИЯ РЕЙДА (12 КАРТ)',
+  show('ЛОКАЦИЯ РЕЙДА',
     small('Смена карты сбросит готовность и временные метки. Сохранённые правила выходов UNTAR останутся.'),
     el('div', 'choices', ...choices)
   );
@@ -1093,8 +1050,8 @@ function nextRaid() {
 function renderRaid() {
   const map = maps.get(raid.map) || catalog.maps[0];
   const members = state.players.filter(p => p.joined);
-  const phase = raid.active ? `LIVE · ${raid.group ? 'ГРУППА' : 'СОЛО'}` : 'СБОР';
-  $('phase').textContent = `РЕЙД ${String(raid.number).padStart(2, '0')} // ${phase} · R${state.revision}`;
+  const phase = raid.active ? (raid.group ? 'В РЕЙДЕ · ГРУППА' : 'В РЕЙДЕ · СОЛО') : 'СБОР';
+  $('phase').textContent = `РЕЙД ${String(raid.number).padStart(2, '0')} · ${phase}`;
 
   const locEl = $('location');
   if (!raid.active && canManage()) {
@@ -1133,7 +1090,8 @@ function renderRaid() {
   // ---- LEFT TOP: ROSTER ----
   const roster = $('roster');
   roster.replaceChildren(
-    heading('ОТРЯД', 'team', badge(`${members.length}/${state.players.length}`, 'brass')),
+    heading('ОТРЯД', 'team', row(badge(`${members.length}/${state.players.length}`, 'brass'),
+      state.admin && tool('Пригласить в отряд', 'plus', () => openAccessModal('invite')))),
     row(
       button('Цель', 'target', () => edit('goal', 'Личная цель на рейд', me.goal)),
       button(`Ключи (${playerKeys(me).length})`, 'key', openKeysModal)
@@ -1172,23 +1130,23 @@ function renderRaid() {
       supply.append(needRow(n, p));
     }
   }
-  if (!hasNeeds) supply.append(text('Список пуст. Добавьте нужные FIR-предметы для квестов и убежища.', 'muted'));
+  if (!hasNeeds) supply.append(small('Запишите, что ищете. Поиск «Брать?» покажет друзьям ваши предметы.'), button('Добавить предмет', 'plus', () => needForm(), 'link'));
 
   // ---- RIGHT TOP: PLAN B ----
   const plan = $('plan');
-  plan.replaceChildren(heading('ПЛАН Б', 'routes', badge('UNTAR S2', 'untar')));
+  plan.replaceChildren(heading('ПЛАН Б', 'routes', badge(raid.active ? 'По отметкам' : 'Подготовка', 'brass')));
   for (const line of state.plan || []) {
     const cls = line.startsWith('По отметкам всех:') ? 'step step-primary' : line.startsWith('План Б:') ? 'step step-backup' : 'step';
     plan.append(text(line, cls));
   }
-  if (!raid.active) {
+  if (!raid.active && members.length) {
     const ready = members.filter(p => p.ready).length;
     plan.append(el('div', 'preflight',
       el('strong', '', `ГОТОВЫ ${ready} / ${members.length}`),
       text('Сверьте квесты, ключи, евро/рубли на автовыход и личные модификаторы.')
     ));
     plan.append(button('Выбрать задания', 'quest', openQuests, 'link'));
-  } else if (me.joined) {
+  } else if (raid.active && me.joined && me.status === 'alive') {
     plan.append(button(
       me.hostile ? 'ООН враждебна мне · снять' : 'ООН враждебна мне',
       'warn',
@@ -1203,16 +1161,13 @@ function renderRaid() {
     plan.append(details);
   }
 
-  // ---- RIGHT BOTTOM: EXITS (WITH 1-CLICK PRESETS + MAP SYNC!) ----
   const exitsPanel = $('exits');
-  exitsPanel.replaceChildren(
-    heading('ВЫХОДЫ', 'exit', canManage() && tool('Добавить / поправить выход', 'plus', addExit)),
-    renderExitPresets(raid.exits || [])
-  );
-  for (const exit of raid.exits || []) {
-    exitsPanel.append(exitRow(exit, members));
-  }
-  if (!raid.exits?.length) exitsPanel.append(text('Выходы не указаны. Добавьте вручную.', 'muted'));
+  exitsPanel.replaceChildren(heading('ВЫХОДЫ', 'exit', canManage() && tool('Добавить выход', 'plus', () => addExit())));
+  if (raid.exits?.length) {
+    exitsPanel.append(row(button('Сверить по O · O', 'list', openBatchExitsModal, 'ochre-btn')));
+    const live = members.filter(p => p.status === 'alive');
+    raid.exits.forEach((exit, i) => exitsPanel.append(exitRow(exit, live, i)));
+  } else exitsPanel.append(small('Пока нет выходов из игры.'));
 
   switchPanel(panel);
 
@@ -1242,36 +1197,15 @@ function openBatchExitsModal() {
     const kindTag = ex.kind === 'un' ? ' [ООН]' : ex.kind === 'car' ? ' [АВТО]' : ex.kind === 'solo' ? ' [СОЛО]' : '';
     list.append(el('label', 'checkbox', cb, `${ex.name}${kindTag}`));
   }
-  const f = form('Применить пакетом (1 запрос)', () => {
+  const f = form('Сохранить мои отметки', () => {
     const batch = [];
     for (const [name, {cb, initialOn}] of checks.entries()) {
       if (cb.checked !== initialOn) batch.push({kind: 'confirm', value: name, on: cb.checked});
     }
     if (!batch.length) { modal.close(); return; }
     actBatch(batch, {toast: `Обновлено выходов: ${batch.length}`});
-  }, small('Отметьте все выходы из вашего списка по O·O — отправим одним пакетом:'), list);
+  }, small('Дважды нажмите O в игре. Отметьте только доступные вам выходы, условия которых выполнены.'), list);
   show('БЫСТРАЯ СВЕРКА ВЫХОДОВ', f);
-}
-
-function renderExitPresets(exitsList) {
-  if (!exitsList.length) return null;
-  const openNormals = exitsList.filter(e => !e.closed && e.kind === 'normal').map(e => e.name);
-  const sides = [...new Set(exitsList.map(e => e.side).filter(Boolean))];
-  const bar = el('div', 'preset-row');
-  bar.append(button('Пакетом ✓', 'list', openBatchExitsModal, 'ochre-btn'));
-  if (openNormals.length) {
-    bar.append(button('Все обычные', 'check', () => act('confirm_preset', {value: 'all_normal', on: true}, {toast: 'Обычные выходы отмечены'})));
-  }
-  for (const side of sides.slice(0, 3)) {
-    const sideNames = exitsList.filter(e => !e.closed && e.side === side).map(e => e.name);
-    if (sideNames.length) {
-      bar.append(button(side, null, () => act('confirm_preset', {items: sideNames, on: true}, {toast: `Подтверждена сторона: ${side}`})));
-    }
-  }
-  if (me.exits?.length) {
-    bar.append(button('Сбросить мои', 'cross', () => act('confirm_preset', {value: 'clear', on: false})));
-  }
-  return bar.childElementCount ? bar : null;
 }
 
 function memberCard(p) {
@@ -1280,7 +1214,7 @@ function memberCard(p) {
   const head = el('div', 'player',
     el('span', 'avatar', initial(p)),
     el('strong', '', p.name, me.id === p.id && small(' · я')),
-    p.radioOnline && badge('GPS', 'good'),
+    p.radioOnline && badge('Рация', 'good'),
     badge(status, color)
   );
   const node = el('article', 'entry', head);
@@ -1302,54 +1236,113 @@ function memberCard(p) {
   return node;
 }
 
-function addExit() {
-  const name = input('', 56, 'Название выхода в игре');
-  const kind = options(exitKinds, 'Тип выхода', 'normal');
-  show('ДОБАВИТЬ ИЛИ ИЗМЕНИТЬ ВЫХОД',
-    form('Сохранить для сезона', () => act('addExit', {value: name.value, extra: kind.value}),
-      label('Название в игре', name),
-      label('Тип выхода', kind),
-      small('Изменение типа выхода сохранится в сезонных правках этой локации даже после «Следующий рейд».')
+function addExit(exit) {
+  const name = input(exit?.name || '', 56, 'Как в списке по O · O');
+  name.readOnly = !!exit;
+  const kind = options(exitKinds, 'Тип выхода', exit?.kind || 'normal');
+  show(exit ? 'ИЗМЕНИТЬ УСЛОВИЕ' : 'ДОБАВИТЬ ВЫХОД',
+    form('Сохранить для отряда', () => act('addExit', {value: name.value, extra: kind.value}),
+      label('Название в игре', name), label('Тип выхода', kind),
+      small('Сохранится до сброса сезона. Изменение условия сбросит отметки этого выхода.')
     )
   );
 }
 
-function exitRow(exit, members) {
-  const value = exit.name;
-  const [verdictLabel, color] = {yes: ['Сверен', 'good'], no: ['Не подходит', 'bad'], check: ['Проверить', 'caution']}[exit.verdict] || ['Проверить', 'caution'];
-  const rowCls = ['entry', 'exit-entry'];
-  if (exit.verdict === 'yes') rowCls.push('is-yes');
-  else if (exit.verdict === 'no' || exit.closed) rowCls.push('is-no');
-  else if (exit.kind === 'un') rowCls.push('is-un');
-  if (highlightedExit === value) rowCls.push('highlighted');
+function toggleExit(ex) {
+  const on = !me.exits?.includes(ex.name);
+  return act('confirm', {value: ex.name, on}, {toast: on ? `Отмечен: ${ex.name}` : `Отметка снята: ${ex.name}`});
+}
 
-  const titleBtn = button(value, null, () => atlas.focusExit(exit), 'link');
-  const kindBadge = exit.kind === 'un' ? badge('ООН', 'untar') : exit.kind === 'solo' ? badge('СОЛО', 'caution') : exit.kind === 'car' ? badge('АВТО', 'brass') : null;
-  const node = el('article', rowCls.join(' '),
-    row(titleBtn, kindBadge, badge(verdictLabel, color)),
-    small(`${exitKinds[exit.kind] || exit.kind} · ${exit.reason}${exit.note ? ' · ' + exit.note : ''}`)
-  );
+function exitInfo(ex) {
+  const value = ex.name;
+  const mine = me.exits?.includes(value);
+  const confirmed = state.players.filter(p => p.joined && p.status === 'alive' && p.exits?.includes(value));
+  const controls = row();
+  if (!ex.closed) controls.append(button(mine ? 'Снять мою отметку' : 'Есть у меня по O · O', 'check', () => toggleExit(ex), 'primary'));
+  if (ex.hasPos) controls.append(button('На карте', 'target', () => { modal.close(); atlas.focusExit(ex); }));
+  const manage = row();
+  if (canManage()) {
+    manage.append(button('Изменить тип', 'edit', () => addExit(ex)),
+      button(ex.closed ? 'Открыть для всех' : 'Закрыть для всех', null, () => act('closeExit', {value, on: !ex.closed}), ex.closed ? '' : 'danger'));
+    if (state.exitOverrides?.[raid.map]?.some(e => e.name === value)) {
+      manage.append(button('Отменить правку', 'back', () => act('remove_exit_override', {value})));
+    }
+  }
+  show(value, text(`${exitKinds[ex.kind]} · ${ex.reason}`),
+    confirmed.length && small('Сверили: ' + confirmed.map(p => p.name).join(', ')),
+    ex.note && small(ex.note), !ex.hasPos && small('Точка на карте не подтверждена.'),
+    controls, manage);
+}
+
+function exitRow(ex, live, i) {
+  const value = ex.name;
+  const mine = me.exits?.includes(value);
+  const confirmed = live.filter(p => p.exits?.includes(value)).length;
+  const mark = button('', null, () => ex.closed ? exitInfo(ex) : toggleExit(ex), 'confirm-exit');
+  mark.setAttribute('aria-pressed', String(!!mine && !ex.closed));
+  mark.title = ex.reason;
+  mark.append(el('span', 'exit-id', String(i + 1)), value);
+  if (ex.closed) mark.append(small('Закрыт', 'bad'));
+  else if (ex.verdict === 'no') mark.append(small('Нет', 'bad'));
+  else if (live.length) mark.append(small(`${confirmed}/${live.length}`, ex.verdict === 'yes' ? 'good' : ''));
+  const node = el('article', `exit-entry ${ex.verdict}`, mark, tool(`Условия: ${value}`, 'down', () => exitInfo(ex)));
+  node.classList.toggle('highlighted', highlightedExit === value);
   node.dataset.exitRow = value;
   node.onmouseenter = () => atlas.highlightExit(value);
   node.onmouseleave = () => atlas.highlightExit('');
-
-  const confirmed = members.filter(p => p.exits?.includes(value));
-  if (confirmed.length) node.append(small('Подтвердили: ' + confirmed.map(p => p.name).join(', '), 'good'));
-
-  const actions = row();
-  if (!exit.closed) {
-    const on = me.exits?.includes(value);
-    actions.append(button(on ? 'Снять' : 'Есть у меня', 'check', () => act('confirm', {value, on: !on}), on ? 'checked' : ''));
-  }
-  if (canManage()) {
-    const close = () => act('closeExit', {value, on: !exit.closed});
-    const title = exit.closed ? 'Открыть' : exit.kind === 'car' ? 'Уехала' : 'Закрыть';
-    actions.append(button(title, null, () => !exit.closed && confirmed.length
-      ? confirmAction('Закрыть выход?', `«${value}» будет закрыт для всего отряда.`, close, 'Закрыть для всех', 'danger')
-      : close(), exit.closed ? '' : 'danger'));
-  }
-  if (actions.childElementCount) node.append(actions);
   return node;
+}
+
+function fieldReport() {
+  const exits = raid.exits || [];
+  const count = exits.filter(e => e.verdict === 'yes').length;
+  return el('div', 'field-report stack',
+    el('div', 'kicker', 'КОНЕЧНАЯ · СВЕРКА ОТРЯДА'),
+    el('h2', '', count ? `Общих выходов: ${count}` : 'Сверьте выходы в игре'),
+    text('Проверенной схемы и привязки GPS пока нет. Дважды нажмите O. Запишите выходы один раз на отряд, потом каждый отметит свои.'),
+    row(canManage() && button('Записать выходы', 'plus', recordExits, 'primary'),
+      exits.length > 0 && button('Отметить мои', 'list', openBatchExitsModal)),
+    external('https://www.tarkovhideout.com/season/preview/end-of-the-line', 'Снимки и 3D-макет локации')
+  );
+}
+
+function recordExits() {
+  const field = Object.assign(el('textarea'), {rows: 5, required: true, maxLength: 1800});
+  show('ВЫХОДЫ ИЗ ИГРЫ', form('Добавить и отметить у меня', () => {
+    const key = s => s.toLowerCase().replace(/ё/g, 'е').replace(/[- ._/]/g, '');
+    const present = new Set((raid.exits || []).map(e => key(e.name)));
+    const names = new Map(field.value.split(/[\n;,]+/).map(s => s.trim()).filter(Boolean).map(s => [key(s), s]));
+    if (!names.size) return fail(new Error('Введите название выхода.'));
+    const actions = [];
+    for (const [id, value] of names) if (!present.has(id)) actions.push({kind: 'addExit', value, extra: 'normal'});
+    actions.push({kind: 'confirm_preset', items: [...names.values()], on: true});
+    actBatch(actions, {toast: 'Список передан отряду'});
+  }, label('По одному на строку или через запятую', field),
+    small('Указывайте только проверенные выходы. Особые условия можно выставить в списке выходов.')));
+}
+
+function locate(items, mapId) {
+  const search = input('', 64, 'Название, метка или позывной');
+  const results = el('div', 'stack map-results');
+  function filter() {
+    const norm = s => s.toLowerCase().replace(/ё/g, 'е').replace(/[ .-]/g, '');
+    const q = norm(search.value);
+    const entries = items.filter(p => norm(p.name).includes(q));
+    results.replaceChildren(...entries.map(p => {
+      const b = button(p.name, null, () => {
+        if (raid.map !== mapId) return fail(new Error('Локация сменилась. Откройте поиск заново.'));
+        modal.close();
+        p.go();
+      });
+      b.append(small(p.section));
+      return b;
+    }));
+    if (!entries.length) results.append(small('Совпадений нет. Попробуйте часть названия.'));
+  }
+  search.oninput = filter;
+  search.onkeydown = e => { if (e.key === 'Enter') results.querySelector('button')?.click(); };
+  filter();
+  show('НАЙТИ НА КАРТЕ', search, results);
 }
 
 function pinInfo(pin) {
@@ -1363,21 +1356,18 @@ function pinInfo(pin) {
 }
 
 const atlas = createAtlas({
-  external,
+  external, notify, locate, fieldReport,
   select: pinInfo,
-  place: (x, y, floor) => canManage()
-    ? edit('pin', 'Подпись метки для отряда', '', 64, floor ? {x, y, items: [floor]} : {x, y})
-    : notify('Ставить метки могут участники рейда.'),
-  list: () => show('МЕТКИ ОТРЯДА', ...(raid.pins || []).map((p, i) => button(`${i + 1} · ${p.label}`, 'pin', () => pinInfo(p)))),
-  selectExit: ex => {
-    if (ex.closed) {
-      if (canManage()) act('closeExit', {value: ex.name, on: false}, {toast: `Открыт: ${ex.name}`});
-      else notify(`${ex.name}: закрыт отрядом`);
-      return;
-    }
-    const on = me.exits?.includes(ex.name);
-    act('confirm', {value: ex.name, on: !on}, {toast: on ? `Снято: ${ex.name}` : `Подтверждено: ${ex.name}`});
+  place: (x, y, floor) => {
+    if (!canManage()) return notify('Ставить метки могут участники рейда.');
+    const details = {x, y, items: floor ? [floor] : []};
+    const choices = Object.entries(pinKinds).map(([extra, value]) => button(value, 'pin',
+      () => act('pin', {...details, extra, value}), extra === 'rally' ? 'primary' : ''));
+    show('МЕТКА ОТРЯДА', el('div', 'choices', ...choices),
+      button('Подписать вручную', 'edit', () => edit('pin', 'Подпись метки для отряда', '', 64, details)));
   },
+  list: () => show('МЕТКИ ОТРЯДА', ...(raid.pins || []).map((p, i) => button(`${i + 1} · ${p.label}`, 'pin', () => pinInfo(p)))),
+  selectExit: exitInfo,
   hoverExit: name => {
     highlightedExit = name;
     for (const node of document.querySelectorAll('[data-exit-row]')) {
@@ -1422,17 +1412,18 @@ function needRow(n, p) {
     row(n.fir && badge('FIR', 'caution'), n.found > 0 && badge(`+${n.found}`, 'good'))
   );
   const sub = el('div', 'need-sub',
-    small(`${p.name}${p.joined ? '' : ' · вне рейда'}${n.source ? ` · ${n.source}` : ''}`)
+    small([p.name, !p.joined && 'вне рейда', guides.get(n.source)?.title].filter(Boolean).join(' · '))
   );
 
   if (p.id === me.id) {
-    // ZERO-MODAL inline +1 / -1 + 1-click settle!
     const step = el('div', 'qty-step');
-    const dec = button('−1', null, () => act('found', {value: n.item, count: Math.max(0, n.found - 1)}), '');
-    dec.disabled = n.found <= 0;
-    const inc = button('+1', null, () => act('found', {value: n.item, count: Math.min(n.count, n.found + 1)}), 'checked');
-    inc.disabled = n.found >= n.count;
-    step.append(dec, inc);
+    if (raid.active) {
+      const dec = button('−1', null, () => act('found', {value: n.item, count: n.found - 1}));
+      dec.disabled = n.found <= 0;
+      const inc = button('+1', null, () => act('found', {value: n.item, count: n.found + 1}), 'checked');
+      inc.disabled = n.found >= n.count;
+      step.append(dec, inc);
+    }
     if (n.found > 0) {
       step.append(button(`Зачесть ${n.found}`, null, () => act('settle', {value: n.item, count: n.found}, {toast: `Зачтено: ${n.item} ×${n.found}`}), 'ochre-btn'));
     } else {
@@ -1456,7 +1447,7 @@ function renderPersonal() {
     keys.length
       ? el('div', 'chips', ...keys.map(k => el('span', 'chip', icon('key'), k)))
       : small('Ключи не указаны'),
-    modTags || small('Модификаторы UNTAR не настроены (0 / 56)'),
+    modTags || small(me.modifiers?.length ? `Модификаторов: ${me.modifiers.length}` : 'Модификаторы UNTAR не настроены'),
     row(
       button('Цель', 'target', () => edit('goal', 'Личная цель', me.goal)),
       button('Ключи', 'key', openKeysModal),
@@ -1477,7 +1468,7 @@ function renderPersonal() {
 
   const loot = el('section', 'panel',
     heading('МОЙ ЛУТ', 'loot', tool('Добавить предмет', 'plus', () => needForm())),
-    small('«+1» отмечает находку в рейде без модалок. После выхода жмите «Вышел: зачесть».')
+    small('В рейде «+1» отмечает предмет в рюкзаке. После выхода зачтите то, что донесли до схрона.')
   );
   const myFoundCount = (me.needs || []).reduce((acc, n) => acc + (n.found || 0), 0);
   if (myFoundCount > 0) {
@@ -1689,7 +1680,8 @@ function openSearch() {
 function openQuests() {
   clearSearch();
   kindFilter.value = 'quest';
-  whereFilter.value = traderFilter.value = '';
+  whereFilter.value = catalog.guides.some(g => g.kind === 'quest' && g.map === raid.map) ? raid.map : '';
+  traderFilter.value = '';
   navigate('reference');
 }
 query.oninput = () => { if (!query.value) clearSearch(); };

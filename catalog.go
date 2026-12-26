@@ -141,7 +141,23 @@ type catalogHeader struct {
 
 type catalogSnapshot struct {
 	catalogHeader
-	rows []catalogEntry
+	rows  []catalogEntry
+	tasks map[string]*catalogEntry
+}
+
+// Catalog() also asks for empty bundles. Don't scan all items and quests for each card.
+func (s *catalogSnapshot) indexTasks() {
+	s.tasks = make(map[string]*catalogEntry, 512)
+	for n := range s.rows {
+		r := &s.rows[n]
+		if r.QuestID == "" {
+			continue
+		}
+		s.tasks[r.QuestID] = r
+		if id := matchCuratedQuestID(r); id != "" {
+			s.tasks[id] = r
+		}
+	}
 }
 
 type catalogEntry struct {
@@ -154,7 +170,7 @@ type catalogEntry struct {
 	Prices        string      `json:",omitempty"`
 	FleaLow       int         `json:",omitempty"`
 	FleaAvg       int         `json:",omitempty"`
-	FleaCurrency  string      `json:",omitempty"`
+	FleaScanned   int64       `json:",omitempty"`
 	BasePrice     int         `json:",omitempty"`
 	CultistOK     bool        `json:",omitempty"`
 	Updated       int64       `json:",omitempty"`
@@ -218,6 +234,7 @@ func loadIndex(dataDir string) *index {
 		}
 		s.rows = append(s.rows, r)
 	}
+	s.indexTasks()
 	i.current.Store(s)
 	return i
 }
@@ -272,25 +289,26 @@ func (i *index) refreshLocked(ctx context.Context, force bool) error {
 	season, liveMods, metaErr := i.fetchSeason(ctx, force)
 	now := time.Now()
 	old := i.current.Load()
-	if metaErr != nil && !force && old.usable(now) && old.Season.ID != "" {
-		// A network outage is not evidence that the season changed.
-		return metaErr
+	if old.usable(now) && old.Season.ID != "" {
+		// A failed request or a stale CDN copy of S1 must not roll back an active season.
+		if metaErr != nil {
+			return metaErr
+		}
+		if !season.active(now) && season.ID != old.Season.ID && season.Start <= old.Season.Start {
+			return errors.New("tarkov.dev: получены метаданные предыдущего сезона")
+		}
 	}
 	if !season.active(now) {
 		season = catalogSeason{}
 		liveMods = nil
 	}
-	// Never delete old catalog-v1.jsonl or clear i.current before the new snapshot succeeds!
-	ttl := 24 * time.Hour
-	if season.ID != "" {
-		ttl = 3 * time.Hour
-	}
-	if !force && old.usable(now) && old.Season == season && now.Sub(old.Fetched) < ttl {
-		if len(liveMods) > 0 && len(old.Modifiers) == 0 {
+	// Both feeds change during a patch. A mode change bypasses this interval.
+	if !force && old.usable(now) && old.Season == season && now.Sub(old.Fetched) < 3*time.Hour {
+		if len(liveMods) > 0 && !slices.EqualFunc(old.Modifiers, liveMods, sameModifierText) {
 			updated := *old
-			updated.Modifiers = slices.Clone(liveMods)
+			updated.Modifiers = liveMods
 			i.current.Store(&updated)
-			_ = i.save(&updated)
+			return errors.Join(metaErr, i.save(&updated))
 		}
 		return metaErr
 	}
@@ -305,21 +323,19 @@ func (i *index) refreshLocked(ctx context.Context, force bool) error {
 
 	// Conditional ETag/Last-Modified check on items+tasks when refreshing an already-usable same-season snapshot.
 	var preItems, preTasks *http.Response
-	defer func() {
-		if preItems != nil {
-			preItems.Body.Close()
-		}
-		if preTasks != nil {
-			preTasks.Body.Close()
-		}
-	}()
 	if !force && old.usable(now) && old.Season == season &&
 		(old.ItemsETag != "" || old.ItemsMod != "") &&
 		(old.TasksETag != "" || old.TasksMod != "") {
 		itemsRes, itemsNotMod, err1 := i.conditionalGet(ctx, mode+"/items", old.ItemsETag, old.ItemsMod)
-		if err1 == nil && itemsNotMod {
+		if err1 != nil {
+			return errors.Join(metaErr, err1)
+		}
+		if itemsNotMod {
 			tasksRes, tasksNotMod, err2 := i.conditionalGet(ctx, mode+"/tasks", old.TasksETag, old.TasksMod)
-			if err2 == nil && tasksNotMod {
+			if err2 != nil {
+				return errors.Join(metaErr, err2)
+			}
+			if tasksNotMod {
 				updated := *old
 				updated.Fetched = now.UTC()
 				if len(liveMods) > 0 {
@@ -335,8 +351,6 @@ func (i *index) refreshLocked(ctx context.Context, force bool) error {
 	}
 
 	s, err := i.fetchCatalog(ctx, season, liveMods, preItems, preTasks)
-	// Ownership of preItems/preTasks bodies was transferred to fetchCatalog if non-nil.
-	preItems, preTasks = nil, nil
 
 	if err != nil && season.ID != "" && !old.usable(now) && ctx.Err() == nil {
 		// During a rollover the seasonal endpoints can appear staggered; fall back to regular.
@@ -363,14 +377,27 @@ func (i *index) Notice() string {
 	return fmt.Sprintf("%s · справочник tarkov.dev от %s. Условия рейда сверяйте в игре.", label, s.Fetched.UTC().Format("02.01.2006 15:04 UTC"))
 }
 
-// SeasonModifiers implements ModifiersProvider.
-// Prefers live perks.personal[] from active pvp-season/season, falling back to builtin Season 2 list.
+func sameModifierText(a, b Modifier) bool {
+	return a.ID == b.ID && a.Name == b.Name && a.NameEn == b.NameEn && a.Summary == b.Summary
+}
+
+// The planner validates with season2Modifiers. Never offer IDs, costs or
+// conflicts it cannot apply, even when loading an older cached perk list.
 func (i *index) SeasonModifiers() []Modifier {
+	mods := slices.Clone(season2Modifiers)
 	s := i.current.Load()
-	if s != nil && s.usable(time.Now()) && s.Season.ID != "" && len(s.Modifiers) > 0 {
-		return slices.Clone(s.Modifiers)
+	if s.usable(time.Now()) && s.Season.ID != "" {
+		for _, live := range s.Modifiers {
+			for n := range mods {
+				m := &mods[n]
+				if m.ID == live.ID && m.Points == live.Points {
+					m.Name, m.NameEn, m.Summary = live.Name, live.NameEn, live.Summary
+					break
+				}
+			}
+		}
 	}
-	return slices.Clone(season2Modifiers)
+	return mods
 }
 
 // TaskDetails implements TaskDetailProvider.
@@ -379,17 +406,9 @@ func (i *index) TaskDetails(questID string) ([]GuideNeed, []string) {
 	if raw == "" {
 		return nil, nil
 	}
-	if s := i.current.Load(); s != nil && s.usable(time.Now()) {
-		for n := range s.rows {
-			r := &s.rows[n]
-			if r.QuestID == "" {
-				continue
-			}
-			if r.QuestID == raw || matchCuratedQuestID(r) == questID {
-				if len(r.Needs) > 0 || len(r.Keys) > 0 {
-					return slices.Clone(r.Needs), slices.Clone(r.Keys)
-				}
-			}
+	if s := i.current.Load(); s.usable(time.Now()) {
+		if r := s.tasks[raw]; r != nil && (len(r.Needs) > 0 || len(r.Keys) > 0) {
+			return slices.Clone(r.Needs), slices.Clone(r.Keys)
 		}
 	}
 	if b, ok := builtinQuestBundles[questID]; ok {
@@ -404,129 +423,61 @@ func (i *index) CultistCandidates() []CultistCandidate {
 		thresh350k = 350001
 		thresh400k = 400000
 	)
+	now := time.Now()
 	s := i.current.Load()
-	if s == nil || !s.usable(time.Now()) {
+	if !s.usable(now) {
 		return fallbackCultistCandidates()
 	}
 
-	budgetPatterns := []string{
-		"mp5", "mp5sd", "g28", "slimdiary", "дневник", "ssd", "sas", "smt",
-		"moonshine", "самогон", "bitcoin", "биткоин", "stm9",
+	// Choose ordinary consumables close to a threshold, not the most valuable
+	// possessions in the stash (secure containers, quest letters, keycards).
+	type pick struct {
+		row            *catalogEntry
+		qty, threshold int
 	}
-	isBudgetPick := func(r *catalogEntry) bool {
-		for _, p := range budgetPatterns {
-			if strings.Contains(r.Names, p) {
-				return true
-			}
-		}
-		return false
-	}
-
-	var budget, high []catalogEntry
+	var picks []pick
 	for n := range s.rows {
-		r := s.rows[n]
-		if r.ItemID == "" || r.BasePrice <= 0 {
+		r := &s.rows[n]
+		if !r.CultistOK || r.BasePrice < (thresh350k+4)/5 || r.BasePrice > thresh400k {
 			continue
 		}
-		if !r.CultistOK {
-			continue
+		threshold := thresh400k
+		if r.BasePrice*5 < threshold {
+			threshold = thresh350k
 		}
-		if isBudgetPick(&r) && r.BasePrice*5 >= thresh350k {
-			budget = append(budget, r)
-		} else if r.BasePrice >= 70001 {
-			high = append(high, r)
-		}
+		qty := (threshold + r.BasePrice - 1) / r.BasePrice
+		picks = append(picks, pick{r, qty, threshold})
 	}
-	if len(budget) == 0 && len(high) == 0 {
-		// Small test/live snapshots: include any valid items with BasePrice > 0.
-		for n := range s.rows {
-			r := s.rows[n]
-			if r.ItemID != "" && r.BasePrice > 0 && r.CultistOK {
-				high = append(high, r)
-			}
-		}
-	}
-	if len(budget) == 0 && len(high) == 0 {
+	if len(picks) == 0 {
 		return fallbackCultistCandidates()
 	}
-
-	// Sort budget picks by closest reasonable basePrice to 80k-200k, then title.
-	slices.SortStableFunc(budget, func(a, b catalogEntry) int {
-		if a.BasePrice != b.BasePrice {
-			return b.BasePrice - a.BasePrice
+	slices.SortFunc(picks, func(a, b pick) int {
+		if diff := (a.qty*a.row.BasePrice - a.threshold) - (b.qty*b.row.BasePrice - b.threshold); diff != 0 {
+			return diff
 		}
-		return strings.Compare(a.Title, b.Title)
+		return strings.Compare(a.row.Title, b.row.Title)
 	})
-	// Sort high-value items by highest BasePrice descending, then title.
-	slices.SortStableFunc(high, func(a, b catalogEntry) int {
-		if a.BasePrice != b.BasePrice {
-			return b.BasePrice - a.BasePrice
-		}
-		return strings.Compare(a.Title, b.Title)
-	})
-
-	formatCandidate := func(r catalogEntry) CultistCandidate {
-		qty := (thresh400k + r.BasePrice - 1) / r.BasePrice
-		if qty < 1 {
-			qty = 1
-		}
-		var parts []string
-		if qty <= 5 {
-			parts = append(parts, fmt.Sprintf("%d шт. = %d ₽ (порог 400k)", qty, qty*r.BasePrice))
-		} else if r.BasePrice*5 >= thresh350k {
-			parts = append(parts, fmt.Sprintf("5 шт. = %d ₽ (порог 350k)", 5*r.BasePrice))
-		} else {
-			parts = append(parts, fmt.Sprintf("5 шт. = %d ₽", 5*r.BasePrice))
-		}
-		if r.Prices != "" {
+	picks = picks[:min(len(picks), 12)]
+	out := make([]CultistCandidate, 0, len(picks))
+	for _, p := range picks {
+		r := p.row
+		price := fmt.Sprintf("%d шт. = %d ₽ (порог %dk)", p.qty, p.qty*r.BasePrice, p.threshold/1000)
+		if r.Prices != "" && s.freshPrice(r.Updated, now) {
 			first, _, _ := strings.Cut(r.Prices, ";")
-			parts = append(parts, strings.TrimSpace(first))
-		} else if r.FleaLow > 0 {
-			cur := r.FleaCurrency
-			if cur == "" {
-				cur = "RUB"
-			}
-			parts = append(parts, fmt.Sprintf("Барахолка ~%d %s", r.FleaLow, cur))
+			price += " · " + first
+		} else if r.FleaLow > 0 && s.freshPrice(r.FleaScanned, now) {
+			price += fmt.Sprintf(" · Барахолка ~%d RUB/шт.", r.FleaLow)
 		}
-		return CultistCandidate{
-			Title:     r.Title,
-			BaseValue: r.BasePrice,
-			Price:     strings.Join(parts, " · "),
-			URL:       r.URL,
-		}
-	}
-
-	seen := make(map[string]bool, 12)
-	out := make([]CultistCandidate, 0, 12)
-	for _, r := range budget {
-		if len(out) >= 6 {
-			break
-		}
-		if seen[r.ItemID] {
-			continue
-		}
-		seen[r.ItemID] = true
-		out = append(out, formatCandidate(r))
-	}
-	for _, r := range high {
-		if len(out) >= 12 {
-			break
-		}
-		if seen[r.ItemID] {
-			continue
-		}
-		seen[r.ItemID] = true
-		out = append(out, formatCandidate(r))
+		out = append(out, CultistCandidate{Title: r.Title, BaseValue: r.BasePrice, Price: price, URL: r.URL})
 	}
 	return out
 }
 
 func fallbackCultistCandidates() []CultistCandidate {
 	return []CultistCandidate{
-		{Title: "5 × MP5 (от Миротворца) или 5 × Slim Diary", BaseValue: 400000, Price: "Порог 400k базовой цены"},
-		{Title: "2 × Самогон / SSD + SAS (200k база)", BaseValue: 400000, Price: "Стабильный 400k сет на 6ч / 14ч"},
-		{Title: "2 × MP5SD + 1 × Slim Diary / SMT", BaseValue: 400000, Price: "Бюджетный вариант от торговцев"},
-		{Title: "G28 Patrol (бартер Миротворца за Labs Keycard)", BaseValue: 400000, Price: "1 предмет сразу даёт 400k+"},
+		{Title: "Самогон «Лютый Топорист»", BaseValue: 200000, Price: "Ориентир обычного PvP: 2 шт. = 400 000 ₽"},
+		{Title: "SSD", BaseValue: 80000, Price: "Ориентир обычного PvP: 5 шт. = 400 000 ₽"},
+		{Title: "Тонкий ежедневник", BaseValue: 71000, Price: "Ориентир обычного PvP: 5 шт. = 355 000 ₽"},
 	}
 }
 
@@ -587,7 +538,7 @@ func (i *index) BSGStatus(ctx context.Context) (string, string, int64) {
 			cancel()
 			continue
 		}
-		req.Header.Set("User-Agent", "Shtab/2.1 (private EFT squad tool)")
+		req.Header.Set("User-Agent", userAgent)
 		res, err := i.client().Do(req)
 		if err != nil {
 			cancel()
@@ -744,6 +695,11 @@ func catalogNames(parts ...string) string {
 	return b.String()
 }
 
+func (s *catalogSnapshot) freshPrice(timestamp int64, now time.Time) bool {
+	at := time.Unix(timestamp, 0)
+	return timestamp > 0 && !at.After(now.Add(time.Minute)) && now.Sub(at) <= 24*time.Hour && at.UnixMilli() >= s.Season.Start
+}
+
 func formatPriceAge(d time.Duration) string {
 	if d < time.Minute {
 		return "только что"
@@ -825,7 +781,7 @@ func (i *index) Search(query string) []Hit {
 		if score == 0 {
 			continue
 		}
-		if r.Prices != "" || r.FleaLow > 0 || r.FleaAvg > 0 {
+		if (r.Prices != "" && s.freshPrice(r.Updated, now)) || ((r.FleaLow > 0 || r.FleaAvg > 0) && s.freshPrice(r.FleaScanned, now)) {
 			score++
 		}
 		if score <= best[len(best)-1].score {
@@ -850,35 +806,25 @@ func (i *index) Search(query string) []Hit {
 		}
 		h := r.Hit
 		h.Text = label + " · " + h.Text
-		// Align price display window with catalog 24h TTL (instead of vanishing after 6h),
-		// while still blocking pre-season prices in UNTAR mode!
-		updated := time.Unix(r.Updated, 0).UTC()
-		priceFresh := r.Updated > 0 &&
-			!updated.After(now.Add(time.Minute)) &&
-			now.Sub(updated) <= 24*time.Hour &&
-			(s.Season.Start == 0 || updated.UnixMilli() >= s.Season.Start)
-		if priceFresh {
-			age := formatPriceAge(max(0, now.Sub(updated)))
-			if r.Prices != "" {
-				h.Text += fmt.Sprintf("\nПокупка (%s · %s): %s", age, updated.Format("02.01 15:04 UTC"), r.Prices)
+		if r.Prices != "" && s.freshPrice(r.Updated, now) {
+			updated := time.Unix(r.Updated, 0).UTC()
+			h.Text += fmt.Sprintf("\nПокупка (%s · %s): %s", formatPriceAge(now.Sub(updated)), updated.Format("02.01 15:04 UTC"), r.Prices)
+		}
+		if (r.FleaLow > 0 || r.FleaAvg > 0) && s.freshPrice(r.FleaScanned, now) {
+			// tarkov-api/datasources/items.mjs reports these fields in RUB,
+			// not in the currency accepted by the in-game Peace Market.
+			h.Text += "\nБарахолка (" + formatPriceAge(now.Sub(time.Unix(r.FleaScanned, 0))) + "):"
+			if r.FleaLow > 0 {
+				h.Text += fmt.Sprintf(" от %d RUB", r.FleaLow)
 			}
-			if r.FleaLow > 0 || r.FleaAvg > 0 {
-				cur := r.FleaCurrency
-				if cur == "" {
-					if s.Season.ID != "" {
-						cur = "EUR"
-					} else {
-						cur = "RUB"
-					}
+			if r.FleaAvg > 0 {
+				if r.FleaLow > 0 {
+					h.Text += " ·"
 				}
-				switch {
-				case r.FleaLow > 0 && r.FleaAvg > 0:
-					h.Text += fmt.Sprintf("\nБарахолка (%s): от %d %s · ср. 24ч %d %s", age, r.FleaLow, cur, r.FleaAvg, cur)
-				case r.FleaLow > 0:
-					h.Text += fmt.Sprintf("\nБарахолка (%s): от %d %s", age, r.FleaLow, cur)
-				default:
-					h.Text += fmt.Sprintf("\nБарахолка (%s): ср. 24ч %d %s", age, r.FleaAvg, cur)
-				}
+				h.Text += fmt.Sprintf(" ср. 24ч %d RUB", r.FleaAvg)
+			}
+			if s.Season.ID != "" {
+				h.Text += " · оценка tarkov.dev, не цена в евро"
 			}
 		}
 		hits = append(hits, h)
