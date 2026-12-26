@@ -3,54 +3,162 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0a0b0a">
   <meta name="referrer" content="no-referrer">
-  <title>Карты · Авторы и лицензии</title>
+  <title>КАРТЫ // АВТОРЫ И ЛИЦЕНЗИИ · ПЛАН Б</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a0b0a;
+      --surface: #101210;
+      --panel: #151714;
+      --border: #2b2e27;
+      --border-strong: #3e4238;
+      --brass: #9a8866;
+      --brass-bright: #c7b99c;
+      --ink: #e2d8c3;
+      --muted: #7e8275;
+      --mono: 'Cascadia Mono', Consolas, 'Liberation Mono', monospace;
+      --cond: 'Bahnschrift', 'DIN Condensed', 'Roboto Condensed', 'Segoe UI', Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background:
+        linear-gradient(rgba(154, 136, 102, 0.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(154, 136, 102, 0.03) 1px, transparent 1px),
+        var(--bg);
+      background-size: 28px 28px;
+      color: var(--ink);
+      font: 14px/1.55 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    }
+    main {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--border-strong);
+    }
+    .back {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      background: #1c1f1a;
+      border: 1px solid var(--border-strong);
+      color: var(--brass-bright);
+      text-decoration: none;
+      font: 600 0.88rem/1 var(--cond);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    .back:hover { border-color: var(--brass); color: var(--ink); background: #252922; }
+    .tag {
+      font: 600 0.75rem/1 var(--mono);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--brass);
+    }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 18px 20px;
+      margin-top: 14px;
+    }
+    h1, h2 {
+      margin: 0 0 10px;
+      font-family: var(--cond);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--brass-bright);
+    }
+    h1 { font-size: 1.65rem; }
+    h2 {
+      font-size: 1.05rem;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    p { margin: 0 0 10px; color: var(--ink); }
+    p:last-child { margin-bottom: 0; }
+    a { color: var(--brass-bright); text-underline-offset: 3px; }
+    a:hover { color: #ffffff; }
+    details {
+      margin-top: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 10px 14px;
+    }
+    summary {
+      cursor: pointer;
+      font: 600 0.85rem/1.3 var(--mono);
+      color: var(--brass);
+      letter-spacing: 0.04em;
+    }
+    details p { font-size: 0.84rem; color: var(--muted); margin-top: 8px; }
+  </style>
 </head>
 <body>
   <main>
-    <a href="/">Вернуться в штаб</a>
-    <h1>Карты отряда</h1>
-    <p>Белые подписи — ориентиры. Жёлтые ромбы — некоторые возможные выходы, а не подтверждение доступности.
-      Показан основной уровень, на Развязке — первый торговый этаж. Подземные проходы и другие этажи смотрите на интерактивных картах.</p>
-    <p>Перед выходом каждый сверяет список и условия в своём рейде. «Совм.» означает совместный выход ЧВК с Диким.
-      Упоминание ООН в названии само по себе не означает проверку отношения миротворцев.</p>
+    <div class="topbar">
+      <a class="back" href="/">← Вернуться в штаб</a>
+      <span class="tag">NORVINSK // DATA LICENSES</span>
+    </div>
 
-    <h2>Авторы схем</h2>
-    <p>Основа всех 11 карт — <a href="https://github.com/the-hideout/tarkov-dev-svg-maps/tree/5a8b6115d1c0cf56f2ebaac1a96fa5ae3074d178">Escape from Tarkov SVG Maps Project</a>,
-      the-hideout / Tarkov.dev. <a href="https://github.com/the-hideout/tarkov-dev-svg-maps/graphs/contributors">Участники проекта</a>:
-      Shebuka, thaddeus, Razzmatazzz, Hanzik, TheGlu3guy, LuccaAnthoine.</p>
-    <p>Для штаба выбраны и совмещены основные слои, добавлены фон, русские подписи и метки выходов, схемы преобразованы в WebP.
-      Исходные схемы и эти адаптации распространяются по лицензии
-      <a rel="license" href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0 International</a>:
-      с указанием авторства, только для некоммерческого использования, производные работы — на тех же условиях.
-      Материалы предоставляются без гарантий. <a href="https://github.com/the-hideout/tarkov-dev-svg-maps/blob/5a8b6115d1c0cf56f2ebaac1a96fa5ae3074d178/LICENSE.md">Полный текст лицензии</a>.</p>
-    <p><a href="https://github.com/the-hideout/tarkov-dev-svg-maps#%EF%B8%8F-license--use-restrictions">Условия авторов</a> прямо запрещают использование в читах, радарах, ESP, ботах и другом ПО для получения нечестного преимущества. При таком использовании авторы указывают на автоматический отзыв разрешения.</p>
+    <h1>Карты отряда · Лицензии и источники</h1>
 
-    <h2>Ориентиры и выходы</h2>
-    <p>Координаты ориентиров и границы схем — <a href="https://github.com/the-hideout/tarkov-dev/blob/1ad8184dd784a878235ce7be2445e0b1e0c49934/src/data/maps.json">Tarkov.dev, maps.json</a> и геометрия исходных SVG.
-      Названия и координаты выходов — <a href="https://tarkov.dev/api/">Tarkov.dev API</a> (обычный режим),
-      списки выходов — <a href="https://tarkov.help/ru/maps">Tarkov.Help</a> и <a href="https://tarkov.help/ru/article/guide-terminal">сюжетный гайд по Терминалу</a>.
-      Это справочные сведения, не правила сезона UNTAR Control.</p>
-    <details lang="en">
-      <summary>tarkov-dev · MIT License</summary>
-      <p>Copyright (c) 2019 Oskar Risberg</p>
-      <p>Permission is hereby granted, free of charge, to any person obtaining a copy
-        of this software and associated documentation files (the "Software"), to deal
-        in the Software without restriction, including without limitation the rights
-        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-        copies of the Software, and to permit persons to whom the Software is
-        furnished to do so, subject to the following conditions:</p>
-      <p>The above copyright notice and this permission notice shall be included in all
-        copies or substantial portions of the Software.</p>
-      <p>THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-        SOFTWARE.</p>
-    </details>
+    <section>
+      <h2>Обозначения</h2>
+      <p>Белые подписи — ориентиры. Ромбы на схемах и интерактивные маркеры — возможные выходы (зелёный — подтверждён всем отрядом, охра — проверить, красный — закрыт/недоступен, синий — зона ООН / UNTAR). Показан основной уровень; на Развязке — первый торговый этаж. Подземные проходы и дополнительные уровни уточняйте на интерактивных картах.</p>
+      <p>Перед выходом каждый сверяет список и условия в своём рейде. «Совм.» означает совместный выход ЧВК с Диким. Схема новой локации «Конечная» (End of the Line, 1.4.0.0) носит предварительный тактический характер до публикации точной геометрии.</p>
+    </section>
+
+    <section>
+      <h2>Авторы схем</h2>
+      <p>Основа 11 классических карт — <a href="https://github.com/the-hideout/tarkov-dev-svg-maps/tree/5a8b6115d1c0cf56f2ebaac1a96fa5ae3074d178" target="_blank" rel="noreferrer">Escape from Tarkov SVG Maps Project</a>,
+        the-hideout / Tarkov.dev. <a href="https://github.com/the-hideout/tarkov-dev-svg-maps/graphs/contributors" target="_blank" rel="noreferrer">Участники проекта</a>:
+        Shebuka, thaddeus, Razzmatazzz, Hanzik, TheGlu3guy, LuccaAnthoine.</p>
+      <p>Для штаба выбраны и совмещены основные слои, добавлены фон, русские подписи и метки выходов, схемы преобразованы в WebP.
+        Исходные схемы и эти адаптации распространяются по лицензии
+        <a rel="license noreferrer" target="_blank" href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0 International</a>:
+        с указанием авторства, только для некоммерческого использования, производные работы — на тех же условиях.
+        Материалы предоставляются без гарантий. <a href="https://github.com/the-hideout/tarkov-dev-svg-maps/blob/5a8b6115d1c0cf56f2ebaac1a96fa5ae3074d178/LICENSE.md" target="_blank" rel="noreferrer">Полный текст лицензии</a>.</p>
+      <p><a href="https://github.com/the-hideout/tarkov-dev-svg-maps#%EF%B8%8F-license--use-restrictions" target="_blank" rel="noreferrer">Условия авторов</a> прямо запрещают использование в читах, радарах, ESP, ботах и другом ПО для получения нечестного преимущества. Штаб не читает память игры, не перехватывает трафик и не вмешивается в игровой клиент.</p>
+    </section>
+
+    <section>
+      <h2>Ориентиры, выходы и справочник</h2>
+      <p>Координаты ориентиров и границы схем — <a href="https://github.com/the-hideout/tarkov-dev/blob/1ad8184dd784a878235ce7be2445e0b1e0c49934/src/data/maps.json" target="_blank" rel="noreferrer">Tarkov.dev, maps.json</a> и геометрия исходных SVG.
+        Названия и метаданные — <a href="https://json.tarkov.dev/endpoints" target="_blank" rel="noreferrer">Tarkov.dev JSON API</a>,
+        списки выходов — <a href="https://tarkov.help/ru/maps" target="_blank" rel="noreferrer">Tarkov.Help</a> и <a href="https://tarkov.help/ru/article/guide-terminal" target="_blank" rel="noreferrer">сюжетный гайд по Терминалу</a>.</p>
+      <details lang="en">
+        <summary>tarkov-dev · MIT License</summary>
+        <p>Copyright (c) 2019 Oskar Risberg</p>
+        <p>Permission is hereby granted, free of charge, to any person obtaining a copy
+          of this software and associated documentation files (the "Software"), to deal
+          in the Software without restriction, including without limitation the rights
+          to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+          copies of the Software, and to permit persons to whom the Software is
+          furnished to do so, subject to the following conditions:</p>
+        <p>The above copyright notice and this permission notice shall be included in all
+          copies or substantial portions of the Software.</p>
+        <p>THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+          IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+          FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+          OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+          SOFTWARE.</p>
+      </details>
+    </section>
   </main>
 </body>
 </html>

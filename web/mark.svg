@@ -1,3 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
-  <path fill="#ff8144" fill-rule="evenodd" d="M4 5h41l-6 9H14v5h24l5 5v10L24 45 4 34zm10 22v2l10 6 10-6v-2z"/>
+  <path fill="#151714" stroke="#9a8866" stroke-width="2" d="M6 4h30l6 6v26L24 45 6 36z"/>
+  <path fill="#c7b99c" d="M13 11h22l-4 5H19v5h13l4 4v9l-12 6-11-6V11zm6 15v5l5 2.6 6-2.6v-5H19z"/>
+  <path fill="#9a8866" d="M6 4h6v2H8v4H6zm30 0h6v6h-2V6h-4z"/>
 </svg>
