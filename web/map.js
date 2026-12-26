@@ -13,6 +13,23 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
   const root = $('atlas'), view = $('viewport'), image = $('terrain'), surface = $('surface');
   const floor = $('floor-bar'), overlay = $('floor-image'), message = $('map-message');
   const extractLayer = $('extract-layer'), gpsLayer = $('gps-layer'), markersLayer = $('markers');
+  const routeLayer = document.createElement('div'), routeCaption = document.createElement('div');
+  const routeLine = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const order = document.createElementNS(routeLine.namespaceURI, 'path');
+  const visited = document.createElementNS(routeLine.namespaceURI, 'path');
+  visited.classList.add('visited');
+  routeLine.setAttribute('viewBox', '0 0 100 100');
+  routeLine.setAttribute('preserveAspectRatio', 'none');
+  routeLine.setAttribute('aria-hidden', 'true');
+  routeLine.classList.add('route-line');
+  routeLine.append(visited, order);
+  routeLayer.className = 'route-layer';
+  routeLayer.hidden = true;
+  routeCaption.className = 'route-caption';
+  routeCaption.setAttribute('role', 'status');
+  surface.after(routeLine);
+  view.append(routeLayer);
+  let route = [], focusedStop;
   const pointers = new Map();
   let location, data, loaded = false, placing = false, dragged = false;
   let pins = [], exits = [], positions = [], myExits = [], meId;
@@ -27,6 +44,13 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
     left = w + 2 * margin < width ? (width - w) / 2 : clamp(left, width - w - margin, margin);
     top = h + 2 * margin < height ? (height - h) / 2 : clamp(top, height - h - margin, margin);
     surface.style.transform = `translate(${left}px, ${top}px) scale(${scale})`;
+    // Keep strokes in screen pixels: a scaled HTML ancestor would shrink
+    // the SVG dashes to less than one pixel on an overview.
+    if (!routeLayer.hidden) {
+      routeLine.style.transform = `translate(${left}px, ${top}px)`;
+      routeLine.style.width = `${w}px`;
+      routeLine.style.height = `${h}px`;
+    }
 
     // Reserve fixed points first, then fit labels around them. Never move a
     // marker away from its actual position just to make its name fit.
@@ -38,9 +62,13 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
       return true;
     }
     for (const point of symbols) {
-      const x = point.x = left + w * point.px / 100, y = point.y = top + h * point.py / 100;
+      const x = point.x = left + w * point.px / 100;
+      const anchor = top + h * point.py / 100;
+      const y = point.y = anchor + (point.paired ? (anchor < 40 ? 27 : -27) : 0);
+      if (point.paired) point.node.classList.toggle('below', anchor < 40);
       point.node.style.transform = `translate(${x}px, ${y}px)`;
-      point.hidden = point.node.parentNode.hidden || x < -12 || y < -12 || x > width + 12 || y > height + 12;
+      point.hidden = point.node.parentNode.hidden || x < -12 || anchor < -12 || x > width + 12 || anchor > height + 12;
+      if (point.paired) point.node.hidden = point.hidden;
       if (!point.hidden) occupied.push({x, y, w: 13, h: 13});
     }
     for (const p of symbols) {
@@ -125,13 +153,16 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
   function toggleLayer(id, layer, visible = layer.hidden) {
     $(id).setAttribute('aria-pressed', String(visible));
     layer.hidden = !visible;
-    schedule();
+    if (layer === extractLayer && !routeLayer.hidden && loaded) renderSymbols();
+    else schedule();
   }
   $('toggle-extracts').onclick = () => toggleLayer('toggle-extracts', extractLayer);
   $('toggle-gps').onclick = () => toggleLayer('toggle-gps', gpsLayer);
+  $('toggle-route').onclick = () => showRoute(routeLayer.hidden);
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || $('modal').open || $('quick-search').open) return;
     if (placing) setPlacing(false);
+    else if (focusedStop) focusRoute();
     else if (root.classList.contains('expanded')) expand(false);
   });
   view.onkeydown = e => {
@@ -256,7 +287,7 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
   };
   new ResizeObserver(() => fit(!base)).observe(view);
 
-  function marker(layer, px, py, cls, glyph, label, title, action) {
+  function marker(layer, px, py, cls, glyph, label, title, action, paired = false) {
     const node = document.createElement('button');
     node.type = 'button';
     node.title = title;
@@ -267,9 +298,112 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
     node.append(glyph, tag);
     node.onclick = action;
     layer.append(node);
-    symbols.push({node, px, py, tag, size: 0});
+    symbols.push({node, px, py, tag, size: 0, paired});
     return node;
   }
+  function showRoute(on) {
+    if (on && !route.some(s => s.hasPos)) {
+      notify('У целей нет координат. Смотри список маршрута.');
+      return;
+    }
+    if (routeLayer.hidden === !on) return;
+    if (!on) focusedStop = null;
+    toggleLayer('toggle-route', routeLayer, on);
+    if (loaded) renderSymbols();
+  }
+
+  function currentStop(stop) {
+    return stop && route.find(s => s.hasPos && (stop.id ? s.id === stop.id :
+      s.x === stop.x && s.y === stop.y && s.kind === stop.kind && s.floor === stop.floor && s.title === stop.title));
+  }
+
+  function focusRoute(stop) {
+    if (!stop) {
+      focusedStop = null;
+      renderSymbols();
+      return;
+    }
+    if (!loaded || !base) return notify('Карта пока недоступна.');
+    const current = currentStop(stop);
+    if (!current) return notify('Точки нет на текущей карте.');
+    setPlacing(false);
+    focusedStop = current;
+    if (routeLayer.hidden) toggleLayer('toggle-route', routeLayer, true);
+    const level = location.floors?.includes(current.floor) ? current.floor : '';
+    if (activeFloor !== level || selectedLandmark) changeFloor(level);
+    else renderSymbols();
+    focusPoint(current.x, current.y, 3.5);
+  }
+
+  function renderRoute(visible) {
+    const hasPoints = route.some(s => s.hasPos);
+    $('toggle-route').hidden = !hasPoints;
+    if (!hasPoints && !routeLayer.hidden) {
+      focusedStop = null;
+      toggleLayer('toggle-route', routeLayer, false);
+    }
+    if (routeLayer.hidden && !routeLayer.childElementCount) return;
+    routeLayer.replaceChildren();
+    if (routeLayer.hidden) {
+      order.removeAttribute('d');
+      visited.removeAttribute('d');
+      return;
+    }
+    routeLayer.append(routeCaption);
+    focusedStop = currentStop(focusedStop);
+    if (focusedStop && !visible(focusedStop)) focusedStop = null;
+    const groups = new Map();
+    let line = '', done = '', previous = '';
+    route.forEach((s, i) => {
+      if (!s.hasPos) return;
+      if (!visible(s)) {
+        previous = '';
+        return;
+      }
+      const key = `${s.x},${s.y}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(i);
+      if (s.kind === 'backup') return;
+      if (previous && previous !== key) {
+        const leg = `M${previous}L${key}`;
+        if (s.visited) done += leg;
+        else line += leg;
+      }
+      previous = key;
+    });
+    order.setAttribute('d', line);
+    visited.setAttribute('d', done);
+    for (const indices of groups.values()) {
+      // Several objectives may share one door. Keep one true anchor and
+      // cycle through their numbers instead of scattering them on the map.
+      const selected = indices.findIndex(i => route[i] === focusedStop);
+      const n = selected >= 0 ? indices[selected] : indices.find(i => !route[i].visited) ?? indices[0];
+      const s = route[n];
+      const pin = pins.some(p => visible(p) && p.x === s.x && p.y === s.y);
+      const paired = pin || (!extractLayer.hidden && exits.some(e => e.hasPos && e.x === s.x && e.y === s.y));
+      const label = s.floor && !activeFloor ? `${s.title} · ${pin ? '' : '≈ '}${s.floor}` : s.title;
+      const title = indices.map(i => `${i + 1}. ${route[i].visited ? 'Пройдено · ' : ''}${route[i].title} · ${route[i].detail}`).join('\n');
+      const glyph = String(n + 1) + (indices.length > 1 ? '+' : '');
+      const b = marker(routeLayer, s.x, s.y, `marker route-marker route-${s.kind}`, glyph, label, title,
+        () => focusRoute(route[selected < 0 ? n : indices[(selected + 1) % indices.length]]), paired);
+      b.classList.toggle('paired', paired);
+      b.classList.toggle('visited', Boolean(s.visited));
+      b.classList.toggle('focused', selected >= 0);
+    }
+    routeCaption.replaceChildren(groups.size ? 'Порядок точек, не путь по местности' : 'На этом этаже нет точек маршрута');
+    if (focusedStop) {
+      const n = route.indexOf(focusedStop) + 1;
+      const detail = document.createElement('span');
+      detail.textContent = `${n}. ${focusedStop.visited ? 'Пройдено · ' : ''}${focusedStop.title} · ${focusedStop.detail}`;
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.textContent = '×';
+      close.setAttribute('aria-label', 'Скрыть описание точки');
+      close.onclick = () => focusRoute();
+      routeCaption.append(detail, close);
+    }
+  }
+
   function renderSymbols() {
     markersLayer.replaceChildren();
     gpsLayer.replaceChildren();
@@ -306,6 +440,7 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
       b.onmouseleave = () => hoverExit('');
     });
     $('toggle-extracts').hidden = !extractLayer.childElementCount;
+    renderRoute(visible);
     // Measure once per content change, not during every frame of a drag.
     for (const p of symbols) p.size = p.tag.offsetWidth || 120;
     project();
@@ -348,6 +483,9 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
       focusPoint(p.mapX, p.mapY);
     }});
     for (const p of pins) items.push({name: p.label, section: 'Метка', go: () => focusPin(p)});
+    route.forEach((s, i) => {
+      if (s.hasPos) items.push({name: s.title, section: `Маршрут · ${i + 1}`, go: () => focusRoute(s)});
+    });
     for (const ex of exits) if (ex.hasPos) items.push({name: ex.name, section: 'Выход', go: () => focusExit(ex)});
     for (const point of data.points) {
       const [name, x, y, n] = point, level = n ? location.floors[n - 1] : '';
@@ -361,12 +499,17 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
     location = map;
     pins = nextPins || [];
     exits = opts.exits;
+    route = opts.route || [];
     myExits = opts.myExits;
     positions = opts.positions.filter(p => p.hasMapXY && p.map === map.id);
     meId = opts.meId;
     if (changed) {
       data = atlasData[map.id];
       activeFloor = focusedExit = '';
+      focusedStop = null;
+      toggleLayer('toggle-route', routeLayer, false);
+      order.removeAttribute('d');
+      visited.removeAttribute('d');
       setPlacing(false);
       expand(false);
       pointers.clear();
@@ -392,5 +535,5 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
     if (!map.image) message.replaceChildren(fieldReport());
     else if (loaded) renderSymbols();
   }
-  return {update, focus: focusPin, focusExit, highlightExit};
+  return {update, showRoute, focus: point => 'hasPos' in point ? focusRoute(point) : focusPin(point), focusExit, highlightExit};
 }

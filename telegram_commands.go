@@ -13,6 +13,8 @@ const tgHelp = `Штаб UNTAR · /raid — карточка и кнопки
 
 Сезон: /untar — игровая рация и правила ООН. /eotl — как начать «На поводу» и отмечать задания «Конца пути» (в личке).
 
+Сводка в личке: /brief — новости, новые задания, сборки и маршрут. /brief on — при готовности + итоги, /brief 19:00 — по Москве + итоги, /brief off — отключить.
+
 Сбор: /join иду, /skip пропускаю, /ready готов, /wait не готов. /map Таможня, /launch старт. /plan — общий план. /pin 25 50 Сбор — точка в процентах карты, /unpin код — убрать.
 
 В личке: /web — вход в Штаб (Mini App / 1-клик ссылка). /radio — статус и обновление рации на ПК. /me профиль, /name ник, /goal текст. /keys — ключница (+ключ, -ключ, «-» очистить). /quest название — задания и 1-клик лут/ключи. /mods — перки UNTAR (Сезон 2). /ask вопрос — помощник.
@@ -84,8 +86,8 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		}
 		return
 	}
-	if cmd == "start" && arg == "web" {
-		cmd, arg = "web", ""
+	if cmd == "start" && (arg == "web" || arg == "brief") {
+		cmd, arg = arg, ""
 	}
 	if !private {
 		if chat >= 0 || (chat != b.Group && cmd != "bind") {
@@ -132,7 +134,7 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 	}
 	if !private {
 		switch cmd {
-		case "start", "web", "invite", "radio", "unbind", "wipe", "ask", "me", "name", "quest", "eotl", "need", "found", "settle", "after", "keys", "goal", "mods", "squad", "arsenal":
+		case "start", "web", "invite", "radio", "brief", "unbind", "wipe", "ask", "me", "name", "quest", "eotl", "need", "found", "settle", "after", "keys", "goal", "mods", "squad", "arsenal":
 			b.send(ctx, chat, tgText("Эта команда доступна только в личке с ботом. Не публикуй коды в группе."))
 			return
 		case "raid":
@@ -152,6 +154,9 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		p = tgText("Группа отключена.")
 	case "web":
 		p = b.webPanel(id)
+	case "brief":
+		b.briefCommand(ctx, chat, id, s, arg)
+		return
 	case "arsenal":
 		p = b.arsenalCommand(id, s, arg)
 	case "invite":
@@ -421,6 +426,7 @@ func (b *tgBot) radioPanel(id, arg string, s State) tgPanel {
 		return tgPanel{
 			text: "Рация на ПК · " + status +
 				"\n\nУже подключена? Закрой EFT, распакуй ZIP, открой Radio.cmd → 1. Дальше рация обновляется сама вне игры. Токен и настройки сохранятся. Отключить: Radio.cmd → 2." +
+				"\n\nГолос: Ctrl+Alt+6. Первый раз разреши микрофон, затем удерживай 6 до 6 секунд. «Куда идти?», «Какой выход?», «Что собрать?», «Кто жив?», «Ключи», «Итоги». Выключить: Radio.cmd → 4." +
 				"\n\nПервое подключение или замена ПК: /radio new (отключит прежний токен).\nОтозвать: /radio revoke",
 			rows: [][]tgButton{{download}},
 		}

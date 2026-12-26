@@ -118,8 +118,9 @@ func (s catalogSeason) label() string {
 	return "Сезонный PvP"
 }
 
-type catalogMapExtract struct {
+ type catalogMapExtract struct {
 	Name   string  `json:"name"`
+	Code   string  `json:"code,omitempty"`
 	Kind   string  `json:"kind,omitempty"`
 	X      float64 `json:"x"`
 	Y      float64 `json:"y"`
@@ -139,6 +140,7 @@ type catalogHeader struct {
 	TasksETag               string                         `json:",omitempty"`
 	TasksMod                string                         `json:",omitempty"`
 	HasArmory, MarketClosed bool                           `json:",omitempty"`
+	HasQuestStops           bool                           `json:",omitempty"`
 	UnreliableTraders       bool                           `json:",omitempty"`
 }
 
@@ -207,6 +209,7 @@ type catalogEntry struct {
 	QuestID       string      `json:",omitempty"`
 	MapID         string      `json:",omitempty"`
 	QuestMaps     []string    `json:",omitempty"`
+	Stops         []QuestStop `json:",omitempty"`
 	Names         string      // searchable RU/EN names, abbreviations and synonyms
 	Details       string      `json:",omitempty"` // normalized objectives or ingredients
 	Prices        string      `json:",omitempty"`
@@ -350,7 +353,9 @@ func (i *index) refreshLocked(ctx context.Context, force bool) error {
 	if old != nil && old.UnreliableTraders {
 		interval = 30 * time.Minute
 	}
-	if !force && old.usable(now) && old.HasArmory && old.Season == season && now.Sub(old.Fetched) < interval {
+	// An older cache still works offline but a 304 cannot supply missing objectives.
+	reusable := !force && old.usable(now) && old.HasArmory && old.HasQuestStops && old.Season == season
+	if reusable && now.Sub(old.Fetched) < interval {
 		if len(liveMods) > 0 && !slices.EqualFunc(old.Modifiers, liveMods, sameModifierText) {
 			updated := *old
 			updated.Modifiers = liveMods
@@ -370,7 +375,7 @@ func (i *index) refreshLocked(ctx context.Context, force bool) error {
 
 	// Conditional ETag/Last-Modified check on items+tasks when refreshing an already-usable same-season snapshot.
 	var preItems, preTasks *http.Response
-	if !force && old.usable(now) && old.HasArmory && old.Season == season &&
+	if reusable &&
 		(old.ItemsETag != "" || old.ItemsMod != "") &&
 		(old.TasksETag != "" || old.TasksMod != "") {
 		itemsRes, itemsNotMod, err1 := i.conditionalGet(ctx, mode+"/items", old.ItemsETag, old.ItemsMod)

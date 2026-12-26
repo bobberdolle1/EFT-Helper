@@ -51,6 +51,7 @@ CREATE INDEX IF NOT EXISTS idx_undo_actor ON undo_history(actor, id DESC);
 CREATE TABLE IF NOT EXISTS radio_tokens(hash BLOB PRIMARY KEY, owner TEXT NOT NULL UNIQUE REFERENCES member(id) ON DELETE CASCADE, created INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tracker_tokens(owner TEXT PRIMARY KEY REFERENCES member(id) ON DELETE CASCADE, token TEXT NOT NULL, updated INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS season_archive(season_id INTEGER PRIMARY KEY, archived_at INTEGER NOT NULL, snapshot BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS briefing(owner TEXT PRIMARY KEY REFERENCES member(id) ON DELETE CASCADE, slot TEXT NOT NULL DEFAULT '', last_day TEXT NOT NULL DEFAULT '', last_report TEXT NOT NULL DEFAULT '', quests BLOB);
 `
 
 const (
@@ -201,6 +202,7 @@ func (s *server) init() error {
 		log.Printf("store: saved map %q missing from catalog, falling back to %q", s.state.Raid.Map, fallback.ID)
 		s.state.setMap(fallback)
 	}
+	s.state.startDebriefs()
 	// Normalize keys & modifier flags for existing players.
 	for i := range s.state.Players {
 		s.playerRev[s.state.Players[i].ID] = s.state.Revision
@@ -334,6 +336,9 @@ func (s *server) viewLocked(id string) State {
 	players := slices.Clone(v.Players)
 	for i := range players {
 		p := &players[i]
+		if p.ID != id {
+			p.Debrief = nil
+		}
 		if seen, ok := s.radioSeen[p.ID]; ok && now.Sub(seen) <= radioOnlineWindow {
 			p.RadioOnline = true
 			if p.ID == id {
@@ -356,6 +361,9 @@ func (s *server) viewLocked(id string) State {
 		v.ExitOverrides = ov
 	}
 	v.brief(s.cat)
+	v.After = debriefLines(v, id, s.cat)
+	v.Raid.Visited = slices.Clone(v.Raid.Visited)
+	v.Route = routeProgress(v.Raid, squadRoute(v, s.cat))
 	return v
 }
 func (s *server) View(id string) State         { s.mu.RLock(); defer s.mu.RUnlock(); return s.viewLocked(id) }
@@ -490,6 +498,7 @@ func undoChanges(next *State, before, after State) bool {
 		return false
 	}
 	if !undoField(&next.Raid.Exits, before.Raid.Exits, after.Raid.Exits) ||
+		!undoField(&next.Raid.Visited, before.Raid.Visited, after.Raid.Visited) ||
 		!undoField(&next.ExitOverrides, before.ExitOverrides, after.ExitOverrides) {
 		return false
 	}
@@ -526,6 +535,7 @@ func undoChanges(next *State, before, after State) bool {
 			!undoField(&p.Hostile, b.Hostile, a.Hostile) || !undoField(&p.Status, b.Status, a.Status) ||
 			!undoField(&p.Exits, b.Exits, a.Exits) || !undoField(&p.Needs, b.Needs, a.Needs) ||
 			!undoField(&p.Tasks, b.Tasks, a.Tasks) || !undoField(&p.Done, b.Done, a.Done) ||
+			!undoDebrief(p, b, a) ||
 			!undoField(&p.Keys, b.Keys, a.Keys) || !undoField(&p.KeyList, b.KeyList, a.KeyList) ||
 			!undoField(&p.Modifiers, b.Modifiers, a.Modifiers) || !undoField(&p.ModifierFlags, b.ModifierFlags, a.ModifierFlags) {
 			return false
@@ -587,6 +597,7 @@ func (s *server) doUndoLocked(id string) (State, error) {
 		return State{}, errStale
 	}
 	next.syncMapExits(loc)
+	next.startDebriefs()
 	next.Revision = s.state.Revision + 1
 	buf, err := json.Marshal(next)
 	if err != nil {
@@ -882,6 +893,7 @@ func (s *server) WipeSeason(adminID string) (State, error) {
 		p.Exits = nil
 		p.Tasks = nil
 		p.Done = nil
+		p.Debrief = nil
 		p.Goal = ""
 		p.Keys = ""
 		p.KeyList = nil
@@ -1164,10 +1176,12 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 				v.Raid.Group = true
 				applied = true
 			}
+			v.startDebriefs()
 		}
 
 	case "raid_end":
-		switch strings.ToLower(strings.TrimSpace(ev.Outcome)) {
+		outcome := strings.ToLower(strings.TrimSpace(ev.Outcome))
+		switch outcome {
 		case "survived", "out":
 			p.Status = "out"
 		case "dead", "killed", "kia", "mia":
@@ -1176,6 +1190,11 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 			p.Status = "run"
 		default:
 			return ignore("unknown raid outcome")
+		}
+		if outcome == "mia" {
+			p.recordOutcome("mia")
+		} else {
+			p.recordOutcome(p.Status)
 		}
 		delete(v.Positions, id)
 		applied = true
@@ -1188,23 +1207,18 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 		}
 		switch evType {
 		case "quest_started":
-			if !slices.Contains(p.Tasks, qid) {
-				p.Tasks = toggle(p.Tasks, qid, true)
-				p.Done = toggle(p.Done, qid, false)
-				applied = true
+			applied = p.setQuest(&v.Raid, qid, "active")
+			if applied {
 				msg = "quest added: " + qid
 			}
 		case "quest_completed":
-			if !slices.Contains(p.Done, qid) || slices.Contains(p.Tasks, qid) {
-				p.Done = toggle(p.Done, qid, true)
-				p.Tasks = toggle(p.Tasks, qid, false)
-				applied = true
+			applied = p.setQuest(&v.Raid, qid, "done")
+			if applied {
 				msg = "quest completed: " + qid
 			}
 		case "quest_failed":
-			if slices.Contains(p.Tasks, qid) {
-				p.Tasks = toggle(p.Tasks, qid, false)
-				applied = true
+			applied = p.setQuest(&v.Raid, qid, "failed")
+			if applied {
 				msg = "quest failed: " + qid
 			}
 		}
@@ -1272,6 +1286,7 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 			msg = "UNTAR marked hostile"
 		case "dead":
 			p.Status = "dead"
+			p.recordOutcome("dead")
 			delete(v.Positions, id)
 			applied = true
 			msg = "marked KIA"

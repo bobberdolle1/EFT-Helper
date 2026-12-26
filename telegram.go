@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -103,6 +104,7 @@ type tgBot struct {
 	asking      chan struct{}
 	refreshing  chan struct{}
 	lastCardRev int64
+	news        atomic.Pointer[briefNews]
 }
 
 type tgParams map[string]any
@@ -316,6 +318,10 @@ func runTelegram(ctx context.Context, h Hub, token, baseURL, portalURL, dataDir 
 	go b.discoverMe(ctx)
 	go b.poll(ctx, b.Offset, batch, saved)
 	go b.menu(ctx)
+	if s, ok := h.(*server); ok {
+		go b.loadBriefNews(ctx)
+		go b.dispatchBriefings(ctx, s)
+	}
 	changes := h.Updates()
 	b.schedule(0)
 	for {
@@ -364,6 +370,7 @@ func (b *tgBot) menu(ctx context.Context) {
 	privateCommands := []tgParams{
 		{"command": "raid", "description": "Карточка рейда и состав"},
 		{"command": "web", "description": "Штаб: Mini App / 1-клик вход"},
+		{"command": "brief", "description": "Сводка перед игрой и подписка на итоги"},
 		{"command": "arsenal", "description": "Подобрать комплект и список покупок под бюджет"},
 		{"command": "quest", "description": "Задания + 1-клик лут/ключи"},
 		{"command": "eotl", "description": "Конец пути · цепочка «На поводу»"},

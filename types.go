@@ -23,6 +23,7 @@ type Player struct {
 	Needs         []Need        `json:"needs"`
 	Modifiers     []string      `json:"modifiers,omitempty"`
 	ModifierFlags ModifierFlags `json:"modifierFlags"`
+	Debrief       *RaidDebrief  `json:"debrief,omitempty"`
 	RadioOnline   bool          `json:"radioOnline,omitempty"`
 	RadioVersion  string        `json:"radioVersion,omitempty"`
 	RadioAuto     bool          `json:"radioAuto,omitempty"`
@@ -112,13 +113,14 @@ type PlayerPos struct {
 }
 
 type Raid struct {
-	Number         int    `json:"number"`
-	Map            string `json:"map"` // normalized map id
-	Active         bool   `json:"active"`
-	Group          bool   `json:"group"` // locked on departure
-	Exits          []Exit `json:"exits"`
-	Pins           []Pin  `json:"pins"`
-	RecommendedMap string `json:"recommendedMap,omitempty"`
+	Number         int      `json:"number"`
+	Map            string   `json:"map"` // normalized map id
+	Active         bool     `json:"active"`
+	Group          bool     `json:"group"` // locked on departure
+	Exits          []Exit   `json:"exits"`
+	Pins           []Pin    `json:"pins"`
+	Visited        []string `json:"visited,omitempty"`
+	RecommendedMap string   `json:"recommendedMap,omitempty"`
 }
 
 type State struct {
@@ -130,7 +132,9 @@ type State struct {
 	HasMultiInvite bool                      `json:"hasMultiInvite,omitempty"`
 	Players        []Player                  `json:"players"`
 	Raid           Raid                      `json:"raid"`
-	Plan           []string                  `json:"plan"`   // ordered plain text lines
+	Plan           []string                  `json:"plan"` // ordered plain text lines
+	Route          []RouteStop               `json:"route,omitempty"`
+	After          []string                  `json:"after,omitempty"`
 	Season         string                    `json:"season"` // status notice
 	AI             bool                      `json:"ai"`
 	Positions      map[string]PlayerPos      `json:"positions,omitempty"`
@@ -163,6 +167,7 @@ type Guide struct {
 	Kind          string      `json:"kind"` // quest, build, ammo, tip, hideout, map
 	Map           string      `json:"map"`
 	Maps          []string    `json:"maps,omitempty"` // objectives spanning multiple raids
+	Stops         []QuestStop `json:"stops,omitempty"`
 	Title         string      `json:"title"`
 	Text          string      `json:"text"`
 	URL           string      `json:"url"`

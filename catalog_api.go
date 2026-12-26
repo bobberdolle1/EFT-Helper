@@ -813,7 +813,7 @@ func (c *catalogImport) maps() {
 			if exName == "" || nk == "" || seenExtracts[slug][nk] {
 				continue
 			}
-			entry := catalogMapExtract{Name: exName, Kind: inferExtractKind(exName)}
+			entry := catalogMapExtract{Name: exName, Code: ex.Name, Kind: inferExtractKind(exName)}
 			if hasBounds {
 				if ex.Position == nil || ex.Position.X == nil || ex.Position.Z == nil {
 					continue
@@ -890,26 +890,38 @@ type apiTask struct {
 		Map  string   `json:"map"`
 		Keys []string `json:"keys"`
 	} `json:"neededKeys"`
-	Objectives []struct {
-		Description      string     `json:"description"`
-		Type             string     `json:"type"`
-		Optional         bool       `json:"optional"`
-		FoundInRaid      bool       `json:"foundInRaid"`
-		Count            int        `json:"count"`
-		Items            []string   `json:"items"`
-		Maps             []string   `json:"maps"`
-		RequiredKeys     [][]string `json:"requiredKeys"`
-		MarkerItem       string     `json:"markerItem"`
-		ContainsAll      []string   `json:"containsAll"`
-		ContainsCategory []string   `json:"containsCategory"`
-		BuildAttributes  map[string]struct {
-			Value         float64
-			CompareMethod string
-		} `json:"buildAttributes"`
-		Zones []struct {
-			Map string `json:"map"`
-		} `json:"zones"`
-	} `json:"objectives"`
+	Objectives []apiObjective `json:"objectives"`
+}
+
+type apiPosition struct {
+	X, Y, Z *float64
+}
+
+type apiObjective struct {
+	Description      string     `json:"description"`
+	Type             string     `json:"type"`
+	Optional         bool       `json:"optional"`
+	FoundInRaid      bool       `json:"foundInRaid"`
+	Count            int        `json:"count"`
+	Items            []string   `json:"items"`
+	Maps             []string   `json:"maps"`
+	RequiredKeys     [][]string `json:"requiredKeys"`
+	MarkerItem       string     `json:"markerItem"`
+	ContainsAll      []string   `json:"containsAll"`
+	ContainsCategory []string   `json:"containsCategory"`
+	BuildAttributes  map[string]struct {
+		Value         float64
+		CompareMethod string
+	} `json:"buildAttributes"`
+	ExitName string `json:"exitName"`
+	Zones    []struct {
+		Map      string      `json:"map"`
+		Position apiPosition `json:"position"`
+	} `json:"zones"`
+	PossibleLocations []struct {
+		Map       string        `json:"map"`
+		Positions []apiPosition `json:"positions"`
+	} `json:"possibleLocations"`
 }
 
 func (c *catalogImport) tasks(pre *http.Response) error {
@@ -975,6 +987,8 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 			mapID = m
 			questMaps = append(questMaps, slug)
 		}
+		addMap(q.Map)
+		var stops []QuestStop
 
 		trader := c.traderName(q.Trader)
 		text := "Задание"
@@ -1043,21 +1057,27 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 			needs[idx].FIR = needs[idx].FIR || gn.FIR
 		}
 
-		for _, o := range q.Objectives {
+		for n := range q.Objectives {
+			o := &q.Objectives[n]
 			if o.Optional {
 				continue
 			}
-			if q.Map == "" {
-				for _, m := range o.Maps {
-					addMap(m)
-				}
-				for _, z := range o.Zones {
-					addMap(z.Map)
-				}
+			for _, m := range o.Maps {
+				addMap(m)
 			}
+			for _, z := range o.Zones {
+				addMap(z.Map)
+			}
+			for _, loc := range o.PossibleLocations {
+				addMap(loc.Map)
+			}
+			var objectiveKeys []string
 			for _, keyGroup := range o.RequiredKeys {
 				for _, keyID := range keyGroup {
 					addKeyID(keyID)
+					if title := truncateRunes(c.itemTitle(keyID), 64); title != "" && !slices.Contains(objectiveKeys, title) {
+						objectiveKeys = append(objectiveKeys, title)
+					}
 				}
 			}
 
@@ -1152,7 +1172,9 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 				line += " (FIR)"
 			}
 			text += "\n• " + line
+			stops = c.appendObjective(stops, q.Map, o, line, objectiveKeys)
 		}
+		c.scopeQuestKeys(stops, &q)
 
 		if len(questMaps) > 1 {
 			mapID = ""
@@ -1193,6 +1215,7 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 			QuestID:   id,
 			MapID:     mapID,
 			QuestMaps: questMaps,
+			Stops:     stops,
 			Trader:    trader,
 			MinLevel:  q.MinPlayerLevel,
 			Needs:     needs,
@@ -1269,6 +1292,7 @@ func (c *catalogImport) tasks(pre *http.Response) error {
 		c.s.rows[taskRowIdx[id]].Unlocks = unlocks
 	}
 
+	c.s.HasQuestStops = true
 	c.s.TasksETag = etag
 	c.s.TasksMod = lastMod
 	return nil

@@ -1,0 +1,32 @@
+.stash { overflow-wrap: anywhere; }
+.stash-drop {
+  display: grid;
+  justify-items: center;
+  gap: var(--gap);
+  padding: 16px 10px;
+  border: 1px dashed var(--edge-hi);
+  background: var(--panel);
+  text-align: center;
+}
+.stash-drop .row { justify-content: center; }
+.stash-drop.over { border-color: var(--brass-hi); background: var(--hover); }
+.stash h3 { margin-top: 6px; color: var(--brass-hi); }
+.stash-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 10px;
+  background: var(--panel);
+  border-left: 2px solid var(--brass-dim);
+  font-size: .9rem;
+}
+.stash-card > .row:first-child { font-size: 1rem; }
+.stash-card .badge { max-width: 100%; white-space: normal; }
+.stash-card .row > span:not(.badge) { min-width: 0; flex: 1 1 12em; }
+.stash summary { color: var(--brass-hi); padding-block: 5px; }
+.stash details[open] > summary { margin-bottom: 4px; }
+@media (max-width: 480px) {
+  .stash-card .row > span:not(.badge) { flex-basis: 100%; }
+  .stash-drop .row { width: 100%; }
+  .stash-drop button { flex: 1 1 auto; }
+}

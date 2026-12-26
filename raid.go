@@ -163,10 +163,18 @@ func (s *State) removeExitOverride(mapID, name string) bool {
 // - season-persistent exit overrides on that map
 // - unsettled Found loot counts (players settle explicitly in /after or settle_all)
 func (s *State) setMap(loc *Location) {
+	wasActive := s.Raid.Active
 	s.Raid = Raid{Number: s.Raid.Number, Map: loc.ID, Exits: s.buildMapExits(loc)}
 	s.Positions = nil
 	for i := range s.Players {
 		p := &s.Players[i]
+		if wasActive && p.Debrief != nil && p.Debrief.Outcome == "" {
+			if p.Joined {
+				p.Debrief.Outcome = "unknown"
+			} else {
+				p.Debrief = nil
+			}
+		}
 		p.Ready, p.Hostile, p.Status, p.Exits = false, false, "alive", nil
 	}
 }
@@ -248,6 +256,9 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			return errors.New("Карта зафиксирована до конца рейда")
 		}
 	}
+	if r.Active {
+		p.startDebrief(r)
+	}
 	switch a.Kind {
 	case "name":
 		if !valid(v, 32) {
@@ -263,6 +274,7 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			if p.Status == "" {
 				p.Status = "alive"
 			}
+			p.startDebrief(r)
 			if s.participants() > 1 {
 				r.Group = true
 			}
@@ -274,6 +286,15 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 		p.Ready = a.On
 	case "goal":
 		p.Goal = v
+	case "visit":
+		if !r.Active || !p.Joined || p.Status != "alive" {
+			return errors.New("Только участник в рейде может отмечать точки")
+		}
+		stops := routeProgress(*r, squadRoute(*s, c))
+		if v == "" || !slices.ContainsFunc(stops, func(stop RouteStop) bool { return stop.ID == v && stop.Visited != a.On }) {
+			return errors.New("Точка уже изменилась. Открой маршрут заново")
+		}
+		r.Visited = toggle(r.Visited, v, a.On)
 	case "keys":
 		p.Keys = ""
 		p.KeyList = splitKeyString(a.Value)
@@ -313,14 +334,13 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 		if g == nil || g.Kind != "quest" {
 			return errors.New("Задание не найдено")
 		}
-		if a.Kind == "done" {
-			p.Done = toggle(p.Done, v, a.On)
-			p.Tasks = toggle(p.Tasks, v, !a.On)
-		} else {
-			p.Tasks = toggle(p.Tasks, v, a.On)
-			if a.On {
-				p.Done = toggle(p.Done, v, false)
-			}
+		switch {
+		case a.Kind == "done" && a.On:
+			p.setQuest(r, v, "done")
+		case a.Kind == "done" || a.On:
+			p.setQuest(r, v, "active")
+		default:
+			p.setQuest(r, v, "")
 		}
 	case "add_quest_bundle":
 		g := c.guide(v)
@@ -328,8 +348,7 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			return errors.New("Задание не найдено")
 		}
 		if a.On {
-			p.Tasks = toggle(p.Tasks, v, true)
-			p.Done = toggle(p.Done, v, false)
+			p.setQuest(r, v, "active")
 		}
 		needs, keys := g.Needs, g.Keys
 		if len(needs) == 0 && len(keys) == 0 {
@@ -376,12 +395,19 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 				}
 				p.Needs = append(p.Needs, Need{Item: v, ItemID: clean(a.Extra), Count: a.Count, FIR: a.On})
 			} else if a.Count == 0 {
+				if r.Active && p.Joined && p.Needs[i].Found > 0 {
+					p.Needs[i].Found = 0
+					p.Debrief.found(p.Needs[i])
+				}
 				p.Needs = slices.Delete(p.Needs, i, i+1)
 			} else {
 				n := &p.Needs[i]
 				n.Count = a.Count
 				n.Found = min(n.Found, n.Count)
 				n.FIR = a.On
+				if r.Active && p.Joined && n.Found > 0 {
+					p.Debrief.found(*n)
+				}
 				if a.Extra != "" {
 					n.ItemID = clean(a.Extra)
 				}
@@ -396,7 +422,9 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			}
 			if a.Kind == "found" {
 				n.Found = a.Count
+				p.Debrief.found(*n)
 			} else {
+				p.Debrief.settle(*n, a.Count)
 				n.Count -= a.Count
 				n.Found = 0
 				if n.Count == 0 {
@@ -411,7 +439,9 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			kept := p.Needs[:0]
 			for _, n := range p.Needs {
 				if n.Found > 0 {
-					n.Count -= min(n.Found, n.Count)
+					count := min(n.Found, n.Count)
+					p.Debrief.settle(n, count)
+					n.Count -= count
 					n.Found = 0
 				}
 				if n.Count > 0 {
@@ -422,16 +452,21 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			if r.Active && p.Joined {
 				p.Status = "out"
 			}
+			p.recordOutcome("out")
 		case "dead":
 			keepFIRInPouch := a.On && p.ModifierFlags.FIRPouch
 			for i := range p.Needs {
 				if keepFIRInPouch && p.Needs[i].FIR {
 					continue
 				}
+				p.Debrief.settle(p.Needs[i], 0)
 				p.Needs[i].Found = 0
 			}
 			if r.Active && p.Joined {
 				p.Status = "dead"
+			}
+			if p.Debrief != nil && p.Debrief.Outcome != "mia" {
+				p.recordOutcome("dead")
 			}
 		default:
 			return errors.New("Укажи режим разбора: survived или dead")
@@ -447,6 +482,7 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 		switch v {
 		case "alive", "dead", "out", "run":
 			p.Status = v
+			p.recordOutcome(v)
 		default:
 			return errors.New("Неизвестный исход")
 		}
@@ -466,6 +502,7 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 		}
 		r.Active = true
 		r.Group = s.participants() > 1
+		s.startDebriefs()
 	case "next":
 		if !r.Active {
 			return errors.New("Вы уже в лобби")
@@ -615,8 +652,11 @@ func addOrMergeNeed(p *Player, incoming Need) {
 	})
 	if i >= 0 {
 		n := &p.Needs[i]
-		if incoming.FIR {
+		if incoming.FIR && !n.FIR {
 			n.FIR = true
+			if n.Found > 0 && p.Debrief != nil {
+				p.Debrief.item(*n).FIR = true
+			}
 		}
 		if incoming.ItemID != "" && n.ItemID == "" {
 			n.ItemID = incoming.ItemID

@@ -417,10 +417,27 @@ func tgPlan(s State) tgPanel {
 	if text == "" {
 		text = "Пока нет плана. Отметьте участников и цели."
 	}
+	if len(s.Route) > 0 {
+		text = tgClip(text, 1300) + "\n\nМаршрут · порядок целей, не тропа"
+		for i, stop := range s.Route {
+			status := ""
+			if stop.Visited {
+				status = "Прошли · "
+			}
+			text += fmt.Sprintf("\n%d. %s%s — %s", i+1, status, stop.Title, tgClip(stop.Detail, 145))
+			if len(text) > 5400 {
+				text = tgClip(text, 3100) + "\nВесь маршрут — на карте Штаба."
+				break
+			}
+		}
+	}
 	if s.Season != "" {
 		text += "\n\n" + s.Season
 	}
 	p := tgText(text)
+	if n := nextStop(s.Route); n >= 0 && s.Raid.Active && tgPlayer(s).Joined && tgPlayer(s).Status == "alive" {
+		p.row(s, fmt.Sprintf("Прошли %d · %s", n+1, tgClip(s.Route[n].Title, 32)), "visit "+s.Route[n].ID)
+	}
 	p.row(s, "Выходы", "exit", "Карта", "map", "Лут отряда", "loot")
 	p.home(s)
 	return p
@@ -542,7 +559,11 @@ func tgNeeds(s State, after bool, page int) tgPanel {
 	p := tgText("Мой список · сколько ещё нужно\n/need 2 fir Салева — с FIR, без fir — любые\n/need 0 Салева — убрать\n/found 1 Салева — сколько в руках сейчас")
 	if after {
 		op = "after"
-		p.text = "Итоги: " + tgStatus(v, s.Raid.Active) + ". Проверь в схроне FIR и зачёт заданий. «Вынес» спишет всё найденное из нужного, «Сброс» — только отметку находки. Частично: /settle 1 Салева"
+		p.text = "Итоги: " + tgStatus(v, s.Raid.Active)
+		if len(s.After) > 0 {
+			p.text = tgClip(strings.Join(s.After, "\n"), 1800)
+		}
+		p.text += "\n\nПроверь в схроне FIR и зачёт заданий. «Зачесть всё» спишет найденное из нужного, «Сбросить» — только отметку находки. Частично: /settle 1 Салева"
 		if v.ModifierFlags.FIRPouch {
 			p.text += "\nEpsilon X: после гибели FIR-отметки останутся на проверку. Зачти только то, что действительно было в подсумке."
 		}

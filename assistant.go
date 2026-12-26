@@ -433,6 +433,11 @@ func (s *server) control(ctx context.Context, wg *sync.WaitGroup) error {
 							fmt.Fprintln(c, code)
 						}
 					}
+				case trimmed == "voice":
+					c.SetDeadline(time.Now().Add(25 * time.Second))
+					if data, err := s.voiceReply(ctx, s.primaryAdminID(), r); err == nil {
+						c.Write(data)
+					}
 				case trimmed == "events":
 					s.serveSocketEvents(ctx, r, c)
 				case strings.HasPrefix(trimmed, "event "):

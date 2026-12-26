@@ -718,6 +718,8 @@ details[open] > :not(summary) { margin-top: 8px; }
 .no .exit-id { color: #e68273; }
 .exit-entry .tool { background: transparent; color: var(--muted); }
 #exits { gap: 4px; }
+#supply > .heading .row { flex: none; flex-wrap: nowrap; }
+#supply > .heading .row button:first-child { padding-inline: 7px; white-space: nowrap; }
 #exits > .heading { margin-bottom: 4px; }
 #exits > .row { margin-bottom: 6px; }
 #exits > .row button { flex: 1; }
@@ -810,6 +812,10 @@ details[open] > :not(summary) { margin-top: 8px; }
 #floor-bar:has(option:not(:first-child):checked) { color: var(--brass-hi); border-color: var(--brass); }
 #find-place { flex-shrink: 0; }
 .atlas { container-type: inline-size; }
+@container (max-width: 735px) {
+  #toggle-route span { display: none; }
+  .toolbar { overflow-x: auto; scrollbar-width: thin; }
+}
 @container (max-width: 510px) {
   #toggle-extracts span, #placing span, #map-telemetry { display: none; }
   #tools .toolbar button { padding-inline: 6px; }
@@ -819,7 +825,7 @@ details[open] > :not(summary) { margin-top: 8px; }
   #tools .toolbar button { padding-inline: 4px; }
   #floor-bar { flex: 1; padding-inline: 3px; }
 }
-@container (max-width: 350px) {
+@container (max-width: 415px) {
   #pins-count, #gps-count { display: none; }
   .toolbar { gap: 2px; padding-inline: 3px; }
   #floor-bar { min-width: 58px; }

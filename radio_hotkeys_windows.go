@@ -65,7 +65,7 @@ type winMsg struct {
 
 // runRadioHotkeys registers passive OS-level global hotkeys (zero overlays, zero hooks,
 // zero input injection) on a dedicated locked OS thread and dispatches triggers until ctx ends.
-func runRadioHotkeys(ctx context.Context, bindings []radioHotkey, beep bool, logf func(string, ...any), onTrigger func(radioHotkey)) error {
+func runRadioHotkeys(ctx context.Context, bindings []radioHotkey, cfg radioConfig, logf func(string, ...any), onTrigger func(radioHotkey)) error {
 	if len(bindings) == 0 {
 		<-ctx.Done()
 		return nil
@@ -149,7 +149,11 @@ func runRadioHotkeys(ctx context.Context, bindings []radioHotkey, beep bool, log
 				continue
 			}
 			lastTrigger[id] = now
-			if beep {
+			if binding.Action == "voice" {
+				startVoiceQuestion(ctx, cfg, logf)
+				continue
+			}
+			if cfg.Beep {
 				playRadioBeep()
 			}
 			if onTrigger != nil {

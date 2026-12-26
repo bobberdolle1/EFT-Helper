@@ -99,6 +99,7 @@ $startupVbs   = Join-Path $startup 'EFT Radio.vbs'
 $startupLink  = Join-Path $startup 'EFT Radio.lnk'
 $manifestFile = Join-Path $PSScriptRoot 'eft-radio-release.txt'
 $updateSource = Join-Path $PSScriptRoot 'radio-update.ps1'
+$voiceFile = Join-Path $folder 'voice-enabled'
 
 function Stop-EftRadio {
     param([switch]$RemoveAutostart)
@@ -117,7 +118,7 @@ function Stop-EftRadio {
     }
     if ($RemoveAutostart) {
         # The previous .cmd could contain a plaintext bearer token.
-        foreach ($file in @($startupLink, $startupVbs, $launcherBat, $launcher, $profileFile, $updater, $readyFile)) {
+        foreach ($file in @($startupLink, $startupVbs, $launcherBat, $launcher, $profileFile, $updater, $readyFile, $voiceFile)) {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
         }
     }
@@ -151,7 +152,8 @@ function Show-EftRadioStatus {
             Write-Host "  Mode    : $($meta.mode)"
             if ($meta.portalUrl) { Write-Host "  Portal  : $($meta.portalUrl)" }
             if ($meta.destination) { Write-Host "  SSH     : $($meta.destination)" }
-            Write-Host "  Hotkeys : $(if ($meta.hotkeys) { 'Ctrl+Alt+1..5 ON' } else { 'OFF' }) | PruneShots: $($meta.pruneNavShots) | Backfill: $($meta.backfill)"
+            Write-Host "  Hotkeys : $(if ($meta.hotkeys) { 'Ctrl+Alt+1..6 ON' } else { 'OFF' }) | PruneShots: $($meta.pruneNavShots) | Backfill: $($meta.backfill)"
+            Write-Host "  Voice   : $(if ([IO.File]::Exists($voiceFile)) { 'push to talk (6)' } else { 'off' })"
             Write-Host "  Updated : $($meta.updatedAt)"
         } catch {
             Write-Host "  Config  : unreadable ($($_.Exception.Message))" -ForegroundColor Yellow
@@ -263,10 +265,26 @@ if ($Menu) {
         Write-Host '2  Отключить автообновление'
     }
     Write-Host '3  Подключить ПК по новому токену из Telegram (/radio new)'
+    Write-Host '4  Голосовой канал · Ctrl+Alt+6'
     Write-Host '0  Выйти без изменений'
     switch (Read-Host 'Выберите действие') {
         '1' { $EnableUpdates = $true }
         '2' { $DisableUpdates = $true }
+        '4' {
+            if ([IO.File]::Exists($voiceFile)) {
+                [IO.File]::Delete($voiceFile)
+                Write-Host 'Голосовой канал выключен. Для повторного включения потребуется разрешение.'
+                exit 0
+            }
+            Write-Host 'Удерживайте 6 после Ctrl+Alt+6 и спросите: «Куда идти дальше?», «Какой выход?» или «Что собрать?»'
+            Write-Host 'Только при удержании клавиши до 6 секунд звука отправляются в ваш Штаб. Запись не сохраняется.'
+            if ((Read-Host '1 — разрешить, 0 — выход') -eq '1') {
+                New-Item -Path $folder -ItemType Directory -Force | Out-Null
+                [IO.File]::WriteAllText($voiceFile, '1')
+                Write-Host 'Голосовой канал включён.'
+            }
+            exit 0
+        }
         '3' {
             $PortalUrl = 'https://eft.blackwellhub.xyz'
             Write-Host "Адрес: $PortalUrl"
@@ -445,6 +463,6 @@ if ($running.Count -eq 0) {
 Write-Host "[eft-radio] Started ($mode) PID=$($running[0].Id)" -ForegroundColor Green
 Write-Host "[eft-radio] Log file : $logFile"
 if (-not $NoHotkeys) {
-    Write-Host '[eft-radio] Hotkeys  : Ctrl+Alt+1 Машина уехала | 2 ООН враждебна | 3 Погиб | 4 Точка сбора | 5 План Б' -ForegroundColor Cyan
+    Write-Host '[eft-radio] Ctrl+Alt+1 Машина уехала | 2 ООН враждебна | 3 Погиб | 4 Сбор | 5 План Б | 6 Голос (с разрешения)' -ForegroundColor Cyan
 }
 Write-Host '[eft-radio] Controls : .\deploy\bridge.ps1 -Status | -Logs -Follow | -Stop' -ForegroundColor DarkGray

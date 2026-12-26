@@ -96,6 +96,8 @@ func tgHintPanel(data string) (string, int) {
 		return "next", 0
 	case "loot":
 		return "loot", lastPage
+	case "visit":
+		return "plan", 0
 	case "plan", "me", "help":
 		return op, 0
 	case "undo":
@@ -159,6 +161,15 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 	chat, msg := cb.Message.Chat.ID, cb.Message.ID
 	if !private && msg != b.Card {
 		b.answer(ctx, cb.ID, "Это старая карточка. Открой /raid.")
+		return
+	}
+	if cb.Data == "brief:on" || cb.Data == "brief:off" {
+		if !private {
+			b.answer(ctx, cb.ID, "Открой /brief в личке.")
+			return
+		}
+		b.answer(ctx, cb.ID, "")
+		b.briefCommand(ctx, chat, id, s, strings.TrimPrefix(cb.Data, "brief:"))
 		return
 	}
 	// Read-only loadout filters belong to this message, not the current raid.
@@ -258,6 +269,11 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 		} else {
 			view = "raid"
 		}
+
+	case "visit":
+		view = "plan"
+		a = Action{Kind: "visit", Value: arg, On: true}
+		notice = "Отряд прошёл точку"
 
 	case "guide", "task", "drop", "done", "reopen", "bundle":
 		ref, pageStr := tgSplit(arg)

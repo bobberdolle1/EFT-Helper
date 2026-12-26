@@ -9,6 +9,8 @@
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/arsenal.css">
+  <link rel="stylesheet" href="/route.css">
+  <link rel="stylesheet" href="/stash.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -168,6 +170,7 @@
               <select id="floor-bar" aria-label="Этаж карты" hidden></select>
               <button type="button" id="placing" title="Поставить метку отряда · ПКМ по карте" aria-label="Поставить метку"><svg class="icon"><use href="#pin"/></svg><span>Метка</span></button>
               <button type="button" id="pins-open" title="Метки отряда" aria-label="Список меток" hidden><svg class="icon"><use href="#list"/></svg><span id="pins-count">0</span></button>
+              <button type="button" id="toggle-route" title="Маршрут отряда" aria-label="Маршрут на карте" aria-pressed="false"><svg class="icon"><use href="#routes"/></svg><span>Маршрут</span></button>
               <button type="button" id="toggle-extracts" title="Показать или скрыть выходы" aria-label="Выходы" aria-pressed="true"><svg class="icon"><use href="#exit"/></svg><span>Выходы</span></button>
               <button type="button" id="toggle-gps" title="Позиции по последним снимкам PrtScn" aria-label="Позиции отряда" aria-pressed="true" hidden><svg class="icon"><use href="#gps"/></svg><span id="gps-count">0</span></button>
               <button type="button" id="expand-map" title="Развернуть карту"><svg class="icon"><use id="expand-icon" href="#expand"/></svg></button>

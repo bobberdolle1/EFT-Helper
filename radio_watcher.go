@@ -77,7 +77,7 @@ type radioHotkey struct {
 	Label  string
 }
 
-// defaultRadioHotkeys maps Ctrl+Alt+1..5 to tactical mid-raid pings.
+// Ctrl+Alt+1..5 are tactical pings. Voice stays off the event queue.
 func defaultRadioHotkeys() []radioHotkey {
 	return []radioHotkey{
 		{ID: 1, VK: 0x31, Combo: "Ctrl+Alt+1", Action: "car_gone", Label: "Машина уехала"},
@@ -85,6 +85,7 @@ func defaultRadioHotkeys() []radioHotkey {
 		{ID: 3, VK: 0x33, Combo: "Ctrl+Alt+3", Action: "dead", Label: "Я погиб"},
 		{ID: 4, VK: 0x34, Combo: "Ctrl+Alt+4", Action: "rally_pin", Label: "Точка сбора"},
 		{ID: 5, VK: 0x35, Combo: "Ctrl+Alt+5", Action: "plan_b", Label: "План Б / пересчёт"},
+		{ID: 6, VK: 0x36, Combo: "Ctrl+Alt+6", Action: "voice", Label: "Голосовой вопрос"},
 	}
 }
 
@@ -1864,7 +1865,7 @@ func runRadioCompanionWithTransport(ctx context.Context, cfg radioConfig, transp
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = runRadioHotkeys(ctx, defaultRadioHotkeys(), cfg.Beep, logf, func(hk radioHotkey) {
+			_ = runRadioHotkeys(ctx, defaultRadioHotkeys(), cfg, logf, func(hk radioHotkey) {
 				logf("INFO hotkeys: triggered %s -> %s (%s)", hk.Combo, hk.Action, hk.Label)
 				enqueue(radioEventMsg{
 					Type:   "hotkey",

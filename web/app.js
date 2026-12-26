@@ -1,5 +1,6 @@
 import {createAtlas} from './map.js';
 import {createArsenal} from './arsenal.js';
+import {openStash} from './stash.js';
 
 const $ = id => document.getElementById(id);
 const modal = $('modal');
@@ -213,7 +214,8 @@ function apply(next) {
     next.admin === state.admin &&
     next.players.every((p, i) => p.radioOnline === state.players[i]?.radioOnline && p.radioVersion === state.players[i]?.radioVersion &&
       p.radioAuto === state.players[i]?.radioAuto && p.trackerLinked === state.players[i]?.trackerLinked) &&
-    JSON.stringify(next.positions) === JSON.stringify(state.positions);
+    JSON.stringify(next.positions) === JSON.stringify(state.positions) &&
+    JSON.stringify(next.route) === JSON.stringify(state.route);
   if (unchanged) return;
 
   // NEVER close an open modal or wipe user-typed draft on teammate background updates!
@@ -222,6 +224,7 @@ function apply(next) {
   }
 
   const refresh = state && (state.season !== next.season || state.seasonId !== next.seasonId);
+  const finished = state && next.after?.length && next.after[0] !== state.after?.[0];
   const refreshLoot = quickSearch.open && state && next.revision !== state.revision &&
     (next.players.length !== state.players.length || next.players.some((p, i) => {
       const old = state.players[i];
@@ -246,6 +249,7 @@ function apply(next) {
     $('avatar').textContent = initial(me);
   }
   render();
+  if (finished && !modal.open) notify(next.after[0]);
   if (refreshLoot && $('qs-input').value.trim().length >= 2) runQuickSearch($('qs-input').value);
 }
 
@@ -870,6 +874,10 @@ function openRadioPairing() {
       ? text('Рация проверяет подписанные релизы раз в 6 часов вне игры. Отключить: Radio.cmd → 2.')
       : text('Уже подключали ПК? Закройте EFT, распакуйте архив и выберите Radio.cmd → 1. Дальше рация обновится сама вне игры. Токен сохранится.'),
     download(),
+    el('details', 'entry', el('summary', '', 'Голосовой канал · Ctrl+Alt+6'),
+      text('Первое нажатие запрашивает разрешение Windows-рации. Затем удерживайте 6, пока говорите, и отпустите для ответа.'),
+      text('«Куда идти дальше?», «Какой выход?», «Что собрать?», «Ключи», «Кто жив?», «Итоги рейда».'),
+      small('До 6 секунд звука в Штаб, без сохранения. Нужна рация 2.7 или новее. Отключить: Radio.cmd → 4.')),
     small('PrtScn — поделиться позицией по имени снимка. Ctrl+Alt+1 — машина уехала · 2 — ООН враждебна · 3 — погиб · 4 — сбор · 5 — план Б.'),
     small('Рация читает логи EFT без доступа к памяти и оверлеев. Нет гарантии одобрения BattlEye.'),
     button('Подключить ПК', 'radio', () => confirmAction('Выпустить новый токен?',
@@ -1000,7 +1008,8 @@ function openAdminPanel() {
 function profile() {
   const actions = stack(
     button('Сменить позывной', 'edit', () => edit('name', 'Позывной', me.name, 32)),
-    button('EFT-Radio · GPS и хоткеи', 'radio', openRadioPairing, 'untar-btn'),
+    button('EFT-Radio · GPS, голос и хоткеи', 'radio', openRadioPairing, 'untar-btn'),
+    external(botLink('brief'), 'Сводка и автоитоги в Telegram'),
     button('Модификаторы UNTAR', 'sliders', openModifiersBuilder),
     button('TarkovTracker v2 синхронизация', 'refresh', openTrackerSync),
     button('Личный код / ссылка входа', 'key', () => openAccessModal('pair', false)),
@@ -1183,11 +1192,58 @@ function nextRaid() {
   );
 }
 
+function scanStash() {
+  openStash({show, el, row, stack, badge, button, text, small, fail, modal});
+}
+
+function showDebrief() {
+  const [title, ...lines] = state.after;
+  show(title, ...lines.map(line => text(line, 'step')),
+    row(button('Сверить схрон', 'loot', scanStash, 'ochre-btn'),
+      button('Мои задачи', 'quest', () => { modal.close(); navigate('personal'); })),
+    external(botLink('brief'), 'Получать итоги в Telegram'));
+}
+
+function showRoute() {
+  const list = stack();
+  for (const [i, stop] of (state.route || []).entries()) {
+    const title = `${i + 1}. ${stop.title}`;
+    const label = stop.kind === 'backup' ? 'План Б' : stop.kind === 'exit' ? 'Выход' : '';
+    const action = stop.hasPos ? button(title, 'target', () => {
+      if (draft.raid !== raid.number || draft.map !== raid.map || state.route?.[i] !== stop &&
+          JSON.stringify(state.route?.[i]) !== JSON.stringify(stop)) {
+        if (state.route?.length) showRoute(); else modal.close();
+        notify('Маршрут изменился. Выберите точку заново.');
+        return;
+      }
+      modal.close();
+      atlas.showRoute(true);
+      atlas.focus(stop);
+      $('atlas').scrollIntoView({block: 'nearest'});
+    }, 'link') : el('strong', '', title);
+    const visit = stop.id && raid.active && me.joined && me.status === 'alive'
+      ? button(stop.visited ? 'Вернуть' : 'Прошли', stop.visited ? 'back' : 'check',
+        () => act('visit', {value: stop.id, on: !stop.visited}), stop.visited ? 'link' : 'checked')
+      : null;
+    list.append(el('article', 'entry', row(action, label && badge(label, 'brass'),
+      stop.visited && badge('Пройдено', 'good'), visit),
+      stop.detail && text(stop.detail), !stop.hasPos && small('Без точной привязки')));
+  }
+  show('МАРШРУТ ОТРЯДА', small('Нажмите цель, чтобы приблизить. «Прошли» сдвигает маршрут для всех, но не закрывает квест. Линии показывают порядок, а не безопасный путь.'), list);
+  draft.refresh = () => {
+    if (!state.route?.length) return modal.close();
+    const scroll = modal.scrollTop;
+    showRoute();
+    modal.scrollTop = scroll;
+  };
+}
+
 function renderRaid() {
   const map = maps.get(raid.map) || catalog.maps[0];
   const members = state.players.filter(p => p.joined);
   const phase = raid.active ? (raid.group ? 'В РЕЙДЕ · ГРУППА' : 'В РЕЙДЕ · СОЛО') : 'СБОР';
-  $('phase').textContent = `РЕЙД ${String(raid.number).padStart(2, '0')} · ${phase}`;
+  const ended = raid.active && members.length && members.every(p => p.status !== 'alive');
+  $('phase').textContent = `РЕЙД ${String(raid.number).padStart(2, '0')} · ${ended ? 'ЗАВЕРШЁН' : phase}`;
 
   const locEl = $('location');
   if (!raid.active && canManage()) {
@@ -1241,9 +1297,9 @@ function renderRaid() {
   // ---- LEFT BOTTOM: LOOT NEEDS (WITH INLINE +1/-1 + 1-CLICK BATCH!) ----
   const supply = $('supply');
   supply.replaceChildren(
-    heading('КОМУ ЧТО НУЖНО', 'loot',
+    heading('КОМУ ЧТО НУЖНО', null,
       row(
-        tool('Быстрый поиск «Брать?» (Ctrl+K)', 'search', () => openQuickSearch()),
+        button('Схрон', 'loot', scanStash),
         tool('Добавить предмет', 'plus', () => needForm())
       )
     )
@@ -1270,6 +1326,19 @@ function renderRaid() {
   // ---- RIGHT TOP: PLAN B ----
   const plan = $('plan');
   plan.replaceChildren(heading('ПЛАН Б', 'routes', badge(raid.active ? 'По отметкам' : 'Подготовка', 'brass')));
+  if (state.after?.length && (ended || me.status !== 'alive' || !raid.active)) {
+    plan.append(button('Разбор рейда', 'list', showDebrief, 'ochre-btn'));
+    if (ended || me.status !== 'alive') plan.append(text(state.after[0], 'step-primary'));
+  }
+  if (state.route?.length) {
+    const next = state.route.findIndex(stop => stop.id && !stop.visited);
+    plan.append(button(`Маршрут отряда · ${state.route.length}`, 'routes', showRoute, 'ochre-btn'));
+    if (next >= 0 && raid.active && me.joined && me.status === 'alive') {
+      const stop = state.route[next];
+      plan.append(row(text(`${next + 1}. ${stop.title}`, 'step'),
+        button('Прошли', 'check', () => act('visit', {value: stop.id, on: true}), 'link')));
+    }
+  }
   for (const line of state.plan || []) {
     const cls = line.startsWith('По отметкам всех:') ? 'step step-primary' : line.startsWith('План Б:') ? 'step step-backup' : 'step';
     plan.append(text(line, cls));
@@ -1317,6 +1386,7 @@ function renderRaid() {
     myExits: me.exits || [],
     positions: posList,
     meId: me.id,
+    route: state.route || [],
   });
 }
 
@@ -1661,6 +1731,8 @@ function renderPersonal() {
 
   const loot = el('section', 'panel',
     heading('МОЙ ЛУТ', 'loot', tool('Добавить предмет', 'plus', () => needForm())),
+    row(button('Разобрать схрон', 'loot', scanStash, 'ochre-btn'),
+      state.after?.length ? button('Разбор рейда', 'list', showDebrief) : null),
     small('В рейде «+1» отмечает предмет в рюкзаке. После выхода зачтите то, что донесли до схрона.')
   );
   const myFoundCount = (me.needs || []).reduce((acc, n) => acc + (n.found || 0), 0);

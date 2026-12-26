@@ -258,6 +258,7 @@ func (s *server) loadTasks() {
 						MinLevel:      level,
 						Needs:         needs,
 						Keys:          keys,
+						Stops:         entry.Stops,
 						Prerequisites: slices.Clone(prerequisites),
 						Unlocks:       slices.Clone(unlocks),
 					}
@@ -278,6 +279,7 @@ func (s *server) loadTasks() {
 				MinLevel:      entry.MinLevel,
 				Needs:         slices.Clone(entry.Needs),
 				Keys:          slices.Clone(entry.Keys),
+				Stops:         entry.Stops,
 				Prerequisites: slices.Clone(entry.Prerequisites),
 				Unlocks:       slices.Clone(entry.Unlocks),
 			})

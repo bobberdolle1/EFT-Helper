@@ -432,6 +432,7 @@ func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	loginLimiter := newIPLimiter(12, time.Minute)
 	radioLimiter := newIPLimiter(180, time.Minute)
+	voiceLimiter := newIPLimiter(20, time.Minute)
 	s.browserLoginRoutes(mux, loginLimiter)
 
 	root, _ := fs.Sub(web, "web")
@@ -522,7 +523,7 @@ func (s *server) handler() http.Handler {
 	})
 
 	// Per-player Bearer radio token ingestion (for eft-radio.exe — works for ALL squadmates!)
-	mux.HandleFunc("POST /api/radio/event", func(w http.ResponseWriter, r *http.Request) {
+	radio := func(w http.ResponseWriter, r *http.Request) {
 		if !radioLimiter.allow(clientIP(r)) {
 			fail(w, 429, "Слишком много событий радиостанции")
 			return
@@ -538,6 +539,14 @@ func (s *server) handler() http.Handler {
 			fail(w, 401, "Недействительный токен радиостанции")
 			return
 		}
+		if r.URL.Path == "/api/radio/voice" {
+			if !voiceLimiter.allow(clientIP(r)) {
+				fail(w, 429, "Пауза в эфире")
+				return
+			}
+			s.serveVoice(w, r, id)
+			return
+		}
 		var ev RadioEvent
 		if !decode(r, &ev) || strings.TrimSpace(ev.Type) == "" {
 			fail(w, 400, "Некорректное событие радиостанции")
@@ -549,7 +558,9 @@ func (s *server) handler() http.Handler {
 			return
 		}
 		respond(w, 200, resp)
-	})
+	}
+	mux.HandleFunc("POST /api/radio/event", radio)
+	mux.HandleFunc("POST /api/radio/voice", radio)
 
 	authed := func(pattern string, handler func(http.ResponseWriter, *http.Request, string)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -574,6 +585,7 @@ func (s *server) handler() http.Handler {
 		})
 	}
 
+	authed("POST /api/stash", s.scanStash)
 	authed("POST /api/logout", func(w http.ResponseWriter, r *http.Request, id string) {
 		if _, err := s.db.Exec("DELETE FROM sessions WHERE hash=?", digest(sessionOf(r))); err != nil {
 			fail(w, 500, errStorage.Error())
@@ -834,19 +846,35 @@ func (s *server) handler() http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.Method == "POST" {
-			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-				fail(w, 415, "Ожидается JSON")
-				return
-			}
+			media, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 			limit := int64(8192)
-			if r.URL.Path == "/api/actions" || r.URL.Path == "/api/auth/telegram" {
-				limit = 32768
+			switch r.URL.Path {
+			case "/api/stash":
+				if media != "image/jpeg" && media != "image/png" {
+					fail(w, 415, "Нужен снимок PNG или JPEG")
+					return
+				}
+				limit = 8 << 20
+			case "/api/radio/voice":
+				if media != "application/octet-stream" {
+					fail(w, 415, "Нужен звук с рации")
+					return
+				}
+				limit = voicePCMMax
+			default:
+				if media != "application/json" {
+					fail(w, 415, "Ожидается JSON")
+					return
+				}
+				if r.URL.Path == "/api/actions" || r.URL.Path == "/api/auth/telegram" {
+					limit = 32768
+				}
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		// Radio event endpoint uses Bearer token auth (no cookies), so exempt it from
 		// browser CrossOriginProtection only when no session cookie is present.
-		if r.URL.Path == "/api/radio/event" && sessionOf(r) == "" {
+		if (r.URL.Path == "/api/radio/event" || r.URL.Path == "/api/radio/voice") && sessionOf(r) == "" {
 			mux.ServeHTTP(w, r)
 			return
 		}

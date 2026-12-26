@@ -1,0 +1,21 @@
+[Unit]
+Description=EFT Helper — offline squad speech
+
+[Service]
+Type=notify
+UMask=0177
+WorkingDirectory=%h/.local/share/eft-shtab/voice
+Environment=LD_LIBRARY_PATH=%h/.local/share/eft-shtab/voice/usr/lib/x86_64-linux-gnu OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+ExecStartPre=/usr/bin/rm -f %h/.local/share/eft-shtab/voice.sock
+ExecStart=/usr/bin/python3 -I -B voice.py
+ExecStopPost=/usr/bin/rm -f %h/.local/share/eft-shtab/voice.sock
+Restart=on-failure
+RestartSec=5
+MemoryMax=448M
+Nice=5
+LimitCORE=0
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=default.target
