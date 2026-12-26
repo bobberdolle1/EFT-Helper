@@ -366,9 +366,18 @@ func (s *server) viewLocked(id string) State {
 	v.Route = routeProgress(v.Raid, squadRoute(v, s.cat))
 	return v
 }
-func (s *server) View(id string) State         { s.mu.RLock(); defer s.mu.RUnlock(); return s.viewLocked(id) }
-func (s *server) publish(v State, data []byte) { s.state = v; s.raw = data; s.notifyLocked() }
-func storage(err error) error                  { log.Printf("storage: %v", err); return errStorage }
+func (s *server) View(id string) State { s.mu.RLock(); defer s.mu.RUnlock(); return s.viewLocked(id) }
+func (s *server) publish(v State, data []byte) {
+	if v.SeasonID != s.state.SeasonID || v.Raid.Number != s.state.Raid.Number || v.Raid.Map != s.state.Raid.Map {
+		for _, p := range s.state.Players {
+			s.ai.dialogs.reset(p.ID)
+		}
+	}
+	s.state = v
+	s.raw = data
+	s.notifyLocked()
+}
+func storage(err error) error { log.Printf("storage: %v", err); return errStorage }
 
 func (s *server) Do(id string, a Action) (State, error) {
 	return s.DoBatch(id, []Action{a})
@@ -1041,6 +1050,7 @@ func (s *server) MintRadioToken(id string) (string, error) {
 	}
 	delete(s.radioSeen, id)
 	delete(s.radioClient, id)
+	s.ai.dialogs.reset(id)
 	s.notifyLocked()
 	return raw, nil
 }
@@ -1056,6 +1066,7 @@ func (s *server) RevokeRadioToken(id string) error {
 	}
 	delete(s.radioSeen, id)
 	delete(s.radioClient, id)
+	s.ai.dialogs.reset(id)
 	s.notifyLocked()
 	return nil
 }

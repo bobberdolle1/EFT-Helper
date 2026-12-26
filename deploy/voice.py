@@ -17,6 +17,9 @@ ffi.cdef("""
     void vosk_set_log_level(int);
     void *vosk_model_new(const char *);
     void *vosk_recognizer_new_grm(void *, float, const char *);
+    void *vosk_recognizer_new(void *, float);
+    void vosk_recognizer_set_words(void *, int);
+    const char *vosk_recognizer_result(void *);
     int vosk_recognizer_accept_waveform(void *, const char *, int);
     const char *vosk_recognizer_final_result(void *);
     void vosk_recognizer_free(void *);
@@ -55,6 +58,33 @@ COMMANDS = (
 )
 grammar = json.dumps([*COMMANDS, *('штаб ' + cmd for cmd in COMMANDS), '[unk]'],
                      ensure_ascii=False).encode()
+
+
+def transcribe(pcm):
+    """Free speech on the same local model; preserve both sides of a pause."""
+    if not any(pcm):
+        return ''
+    decoder = vosk.vosk_recognizer_new(model, 16000)
+    if not decoder:
+        raise RuntimeError('decoder')
+    try:
+        vosk.vosk_recognizer_set_words(decoder, 1)
+        words = []
+        for pos in range(0, len(pcm), 8000):
+            chunk = pcm[pos:pos + 8000]
+            status = vosk.vosk_recognizer_accept_waveform(decoder, chunk, len(chunk))
+            if status < 0:
+                raise RuntimeError('waveform')
+            if status:
+                result = ffi.string(vosk.vosk_recognizer_result(decoder))
+                words.extend(json.loads(result).get('result', []))
+        result = ffi.string(vosk.vosk_recognizer_final_result(decoder))
+        words.extend(json.loads(result).get('result', []))
+        if not words or sum(w['conf'] for w in words) < 0.5 * len(words):
+            return ''
+        return ' '.join(w['word'] for w in words)
+    finally:
+        vosk.vosk_recognizer_free(decoder)
 
 
 def recognize(pcm):
@@ -124,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in ('/recognize', '/speak'):
+        if self.path not in ('/recognize', '/transcribe', '/speak'):
             return self.reply(404)
         lengths = self.headers.get_all('Content-Length', [])
         if 'Transfer-Encoding' in self.headers or len(lengths) != 1:
@@ -133,8 +163,9 @@ class Handler(BaseHTTPRequestHandler):
         if not size.isascii() or not size.isdigit() or len(size) > 9:
             return self.reply(400)
         size = int(size)
-        pcm = self.path == '/recognize'
-        if size > (6 * 16000 * 2 if pcm else 500 * 4):
+        pcm = self.path != '/speak'
+        seconds = 18 if self.path == '/transcribe' else 6
+        if size > (seconds * 16000 * 2 if pcm else 500 * 4):
             return self.reply(413)
         if not size or (pcm and size % 2):
             return self.reply(400)
@@ -143,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400)
         if pcm:
             try:
-                result = recognize(body)
+                result = transcribe(body) if self.path == '/transcribe' else recognize(body)
             except RuntimeError:
                 return self.reply(500)
             return self.reply(200, json.dumps({'text': result}, ensure_ascii=False).encode())

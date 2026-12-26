@@ -126,6 +126,7 @@ func runRadioHotkeys(ctx context.Context, bindings []radioHotkey, cfg radioConfi
 		started <- startResult{tid: tid}
 
 		lastTrigger := make(map[int]time.Time, len(registeredIDs))
+		var speaker radioSpeaker
 		for {
 			ret, _, callErr := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 			// GetMessageW returns: >0 message received, 0 WM_QUIT, -1 error.
@@ -149,8 +150,8 @@ func runRadioHotkeys(ctx context.Context, bindings []radioHotkey, cfg radioConfi
 				continue
 			}
 			lastTrigger[id] = now
-			if binding.Action == "voice" {
-				startVoiceQuestion(ctx, cfg, logf)
+			if binding.Action == string(quickVoice) || binding.Action == string(chatVoice) {
+				speaker.start(ctx, cfg, binding, logf)
 				continue
 			}
 			if cfg.Beep {

@@ -121,7 +121,7 @@ func run(ctx context.Context) error {
 			return nil
 		case "relay":
 			return relay(dir, "bridge")
-		case "relay-event", "relay-events", "voice", "mcp", "first-login":
+		case "relay-event", "relay-events", "voice", "talk", "mcp", "first-login":
 			return relay(dir, os.Args[1])
 		case "bridge":
 			if len(os.Args) != 3 || strings.HasPrefix(os.Args[2], "-") {
@@ -134,7 +134,7 @@ func run(ctx context.Context) error {
 			}
 			return errors.New("radio companion not compiled in this build")
 		default:
-			return errors.New("usage: eft-shtab [version | bridge user@host | radio [flags] | mcp | relay | relay-event | relay-events | voice | first-login]")
+			return errors.New("usage: eft-shtab [version | bridge user@host | radio [flags] | mcp | relay | relay-event | relay-events | voice | talk | first-login]")
 		}
 	}
 	admins := map[int64]bool{}
@@ -228,7 +228,7 @@ func run(ctx context.Context) error {
 	return err
 }
 
-const appVersion = "2.7.0"
+const appVersion = "2.8.0"
 const userAgent = "Shtab/" + appVersion
 
 func main() {

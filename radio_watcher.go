@@ -85,7 +85,8 @@ func defaultRadioHotkeys() []radioHotkey {
 		{ID: 3, VK: 0x33, Combo: "Ctrl+Alt+3", Action: "dead", Label: "Я погиб"},
 		{ID: 4, VK: 0x34, Combo: "Ctrl+Alt+4", Action: "rally_pin", Label: "Точка сбора"},
 		{ID: 5, VK: 0x35, Combo: "Ctrl+Alt+5", Action: "plan_b", Label: "План Б / пересчёт"},
-		{ID: 6, VK: 0x36, Combo: "Ctrl+Alt+6", Action: "voice", Label: "Голосовой вопрос"},
+		{ID: 6, VK: 0x36, Combo: "Ctrl+Alt+6", Action: string(quickVoice), Label: "Быстрая справка"},
+		{ID: 7, VK: 0x37, Combo: "Ctrl+Alt+7", Action: string(chatVoice), Label: "Разговор с ИИ"},
 	}
 }
 

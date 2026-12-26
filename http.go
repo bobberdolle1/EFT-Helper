@@ -539,12 +539,12 @@ func (s *server) handler() http.Handler {
 			fail(w, 401, "Недействительный токен радиостанции")
 			return
 		}
-		if r.URL.Path == "/api/radio/voice" {
+		if channel := voiceChannel(r.URL.Path); channel != "" {
 			if !voiceLimiter.allow(clientIP(r)) {
 				fail(w, 429, "Пауза в эфире")
 				return
 			}
-			s.serveVoice(w, r, id)
+			s.serveVoice(w, r, id, channel)
 			return
 		}
 		var ev RadioEvent
@@ -561,6 +561,7 @@ func (s *server) handler() http.Handler {
 	}
 	mux.HandleFunc("POST /api/radio/event", radio)
 	mux.HandleFunc("POST /api/radio/voice", radio)
+	mux.HandleFunc("POST /api/radio/talk", radio)
 
 	authed := func(pattern string, handler func(http.ResponseWriter, *http.Request, string)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -855,12 +856,12 @@ func (s *server) handler() http.Handler {
 					return
 				}
 				limit = 8 << 20
-			case "/api/radio/voice":
+			case "/api/radio/voice", "/api/radio/talk":
 				if media != "application/octet-stream" {
 					fail(w, 415, "Нужен звук с рации")
 					return
 				}
-				limit = voicePCMMax
+				limit = int64(voiceChannel(r.URL.Path).maxPCM())
 			default:
 				if media != "application/json" {
 					fail(w, 415, "Ожидается JSON")
@@ -874,7 +875,7 @@ func (s *server) handler() http.Handler {
 		}
 		// Radio event endpoint uses Bearer token auth (no cookies), so exempt it from
 		// browser CrossOriginProtection only when no session cookie is present.
-		if (r.URL.Path == "/api/radio/event" || r.URL.Path == "/api/radio/voice") && sessionOf(r) == "" {
+		if (r.URL.Path == "/api/radio/event" || voiceChannel(r.URL.Path) != "") && sessionOf(r) == "" {
 			mux.ServeHTTP(w, r)
 			return
 		}

@@ -44,7 +44,7 @@ func TestVoiceBoundsAndCredentials(t *testing.T) {
 		size, status int
 	}{
 		{"wrong", "application/octet-stream", 10000, 401}, {tok, "application/json", 10000, 415},
-		{tok, "application/octet-stream", 5000, 400}, {tok, "application/octet-stream", 8001, 400}, {tok, "application/octet-stream", voicePCMMax + 2, 400},
+		{tok, "application/octet-stream", 5000, 400}, {tok, "application/octet-stream", 8001, 400}, {tok, "application/octet-stream", quickVoice.maxPCM() + 2, 400},
 	} {
 		r := httptest.NewRequest("POST", "/api/radio/voice", bytes.NewReader(make([]byte, tc.size)))
 		r.Header.Set("Content-Type", tc.typ)
@@ -61,7 +61,9 @@ func TestVoiceBoundsAndCredentials(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, dest.URL, 307) }))
 	defer origin.Close()
 	cfg := radioConfig{PortalURL: origin.URL, Token: tok}
-	if _, err := cfg.requestVoice(context.Background(), make([]byte, 9000)); err == nil || redirected {
-		t.Fatal("voice must not be forwarded to redirects")
+	for _, ch := range []speechChannel{quickVoice, chatVoice} {
+		if _, err := cfg.requestVoice(context.Background(), make([]byte, 9000), ch); err == nil || redirected {
+			t.Fatal("voice must not be forwarded to redirects")
+		}
 	}
 }

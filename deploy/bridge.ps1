@@ -100,6 +100,7 @@ $startupLink  = Join-Path $startup 'EFT Radio.lnk'
 $manifestFile = Join-Path $PSScriptRoot 'eft-radio-release.txt'
 $updateSource = Join-Path $PSScriptRoot 'radio-update.ps1'
 $voiceFile = Join-Path $folder 'voice-enabled'
+$talkFile = Join-Path $folder 'talk-enabled'
 
 function Stop-EftRadio {
     param([switch]$RemoveAutostart)
@@ -118,7 +119,7 @@ function Stop-EftRadio {
     }
     if ($RemoveAutostart) {
         # The previous .cmd could contain a plaintext bearer token.
-        foreach ($file in @($startupLink, $startupVbs, $launcherBat, $launcher, $profileFile, $updater, $readyFile, $voiceFile)) {
+        foreach ($file in @($startupLink, $startupVbs, $launcherBat, $launcher, $profileFile, $updater, $readyFile, $voiceFile, $talkFile)) {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
         }
     }
@@ -152,7 +153,8 @@ function Show-EftRadioStatus {
             Write-Host "  Mode    : $($meta.mode)"
             if ($meta.portalUrl) { Write-Host "  Portal  : $($meta.portalUrl)" }
             if ($meta.destination) { Write-Host "  SSH     : $($meta.destination)" }
-            Write-Host "  Hotkeys : $(if ($meta.hotkeys) { 'Ctrl+Alt+1..6 ON' } else { 'OFF' }) | PruneShots: $($meta.pruneNavShots) | Backfill: $($meta.backfill)"
+            Write-Host "  Hotkeys : $(if ($meta.hotkeys) { 'Ctrl+Alt+1..7 ON' } else { 'OFF' }) | PruneShots: $($meta.pruneNavShots) | Backfill: $($meta.backfill)"
+            Write-Host "  AI talk : $(if ([IO.File]::Exists($talkFile)) { 'push to talk (7)' } else { 'off' })"
             Write-Host "  Voice   : $(if ([IO.File]::Exists($voiceFile)) { 'push to talk (6)' } else { 'off' })"
             Write-Host "  Updated : $($meta.updatedAt)"
         } catch {
@@ -265,11 +267,27 @@ if ($Menu) {
         Write-Host '2  Отключить автообновление'
     }
     Write-Host '3  Подключить ПК по новому токену из Telegram (/radio new)'
-    Write-Host '4  Голосовой канал · Ctrl+Alt+6'
+    Write-Host '4  Быстрая справка без ИИ · Ctrl+Alt+6'
+    Write-Host "5  Разговор с ИИ · Ctrl+Alt+7 · $(if ([IO.File]::Exists($talkFile)) { 'отключить' } else { 'включить' })"
     Write-Host '0  Выйти без изменений'
     switch (Read-Host 'Выберите действие') {
         '1' { $EnableUpdates = $true }
         '2' { $DisableUpdates = $true }
+        '5' {
+            if ([IO.File]::Exists($talkFile)) {
+                [IO.File]::Delete($talkFile)
+                Write-Host 'Разговор с ИИ выключен. Быстрая справка не изменилась.'
+                exit 0
+            }
+            Write-Host 'Удерживай 7 после Ctrl+Alt+7 до 18 секунд. Штаб распознаёт звук без сохранения.'
+            Write-Host 'Текст и контекст рейда получит ИИ через OMP. При сбое Gemini получит вопрос, свои прошлые реплики и публичные справки. Не диктуй секреты.'
+            if ((Read-Host '1 — разрешить, 0 — выход') -eq '1') {
+                New-Item -Path $folder -ItemType Directory -Force | Out-Null
+                [IO.File]::WriteAllText($talkFile, '1')
+                Write-Host 'Разговор с ИИ включён. Скажи «Повтори» или «Новый разговор» для управления диалогом.'
+            }
+            exit 0
+        }
         '4' {
             if ([IO.File]::Exists($voiceFile)) {
                 [IO.File]::Delete($voiceFile)
@@ -463,6 +481,6 @@ if ($running.Count -eq 0) {
 Write-Host "[eft-radio] Started ($mode) PID=$($running[0].Id)" -ForegroundColor Green
 Write-Host "[eft-radio] Log file : $logFile"
 if (-not $NoHotkeys) {
-    Write-Host '[eft-radio] Ctrl+Alt+1 Машина уехала | 2 ООН враждебна | 3 Погиб | 4 Сбор | 5 План Б | 6 Голос (с разрешения)' -ForegroundColor Cyan
+    Write-Host '[eft-radio] Ctrl+Alt+1 Машина уехала | 2 ООН враждебна | 3 Погиб | 4 Сбор | 5 План Б | 6 Справка | 7 Разговор с ИИ (с разрешения)' -ForegroundColor Cyan
 }
 Write-Host '[eft-radio] Controls : .\deploy\bridge.ps1 -Status | -Logs -Follow | -Stop' -ForegroundColor DarkGray

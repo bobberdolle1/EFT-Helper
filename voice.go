@@ -14,22 +14,49 @@ import (
 	"time"
 )
 
+type speechChannel string
+
 const (
-	voicePCMMax = 6 * 16000 * 2 // 6 s, mono PCM16 LE
-	voiceWAVMax = 5 << 20
+	quickVoice  speechChannel = "voice"
+	chatVoice   speechChannel = "talk"
+	voiceWAVMax               = 5 << 20
 )
+
+func voiceChannel(path string) speechChannel {
+	switch path {
+	case "/api/radio/voice":
+		return quickVoice
+	case "/api/radio/talk":
+		return chatVoice
+	}
+	return ""
+}
+
+func (ch speechChannel) maxPCM() int {
+	if ch == chatVoice {
+		return 18 * 32000
+	}
+	return 6 * 32000 // mono PCM16 LE at 16 kHz
+}
+
+func (ch speechChannel) timeout() time.Duration {
+	if ch == chatVoice {
+		return 60 * time.Second
+	}
+	return 22 * time.Second
+}
 
 var (
 	voiceSlots    = make(chan struct{}, 2)
-	errVoiceInput = errors.New("Нужна запись от 0,25 до 6 секунд")
+	errVoiceInput = errors.New("invalid PCM")
 	errVoiceBusy  = errors.New("Радиоканал занят")
 )
 
-func (s *server) serveVoice(w http.ResponseWriter, r *http.Request, id string) {
-	wav, err := s.voiceReply(r.Context(), id, r.Body)
+func (s *server) serveVoice(w http.ResponseWriter, r *http.Request, id string, ch speechChannel) {
+	wav, err := s.voiceReply(r.Context(), id, r.Body, ch)
 	switch {
 	case errors.Is(err, errVoiceInput):
-		fail(w, 400, errVoiceInput.Error())
+		fail(w, 400, fmt.Sprintf("Нужна запись от 0,25 до %d секунд", ch.maxPCM()/32000))
 	case errors.Is(err, errVoiceBusy):
 		fail(w, 429, errVoiceBusy.Error())
 	case err != nil:
@@ -45,7 +72,7 @@ func voiceAudio(data []byte) bool {
 }
 
 // A private Unix socket, never the portal proxy, carries audio to local speech engines.
-func (s *server) voiceReply(ctx context.Context, id string, input io.Reader) ([]byte, error) {
+func (s *server) voiceReply(ctx context.Context, id string, input io.Reader, ch speechChannel) ([]byte, error) {
 	if id == "" {
 		return nil, errAccess
 	}
@@ -55,11 +82,11 @@ func (s *server) voiceReply(ctx context.Context, id string, input io.Reader) ([]
 	default:
 		return nil, errVoiceBusy
 	}
-	pcm, err := io.ReadAll(io.LimitReader(input, voicePCMMax+1))
-	if err != nil || len(pcm) < 8000 || len(pcm) > voicePCMMax || len(pcm)%2 != 0 {
+	pcm, err := io.ReadAll(io.LimitReader(input, int64(ch.maxPCM()+1)))
+	if err != nil || len(pcm) < 8000 || len(pcm) > ch.maxPCM() || len(pcm)%2 != 0 {
 		return nil, errVoiceInput
 	}
-	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, ch.timeout())
 	defer cancel()
 	client := http.Client{Transport: &http.Transport{
 		DisableKeepAlives: true,
@@ -83,7 +110,11 @@ func (s *server) voiceReply(ctx context.Context, id string, input io.Reader) ([]
 		}
 		return io.ReadAll(io.LimitReader(res.Body, limit+1))
 	}
-	data, err := post("recognize", "application/octet-stream", pcm, 4096)
+	path := "recognize"
+	if ch == chatVoice {
+		path = "transcribe"
+	}
+	data, err := post(path, "application/octet-stream", pcm, 4096)
 	if err != nil {
 		return nil, err
 	}
@@ -97,12 +128,18 @@ func (s *server) voiceReply(ctx context.Context, id string, input io.Reader) ([]
 	if player(v, id) == nil {
 		return nil, errAccess
 	}
-	line := voiceBrief(v, transcript.Text)
-	if line == "" {
-		line = "Не разобрал. Скажи: куда идти дальше, какой выход, что собрать, у кого ключи или итоги рейда."
+	var line string
+	if ch == chatVoice {
+		line = s.talk(ctx, v, transcript.Text)
+	} else {
+		line = voiceBrief(v, transcript.Text)
+		if line == "" {
+			line = "Не разобрал. Скажи: куда идти дальше, какой выход, что собрать, у кого ключи или итоги рейда."
+		}
+		line = tgClip(clean(line), 175)
 	}
-	line = strings.NewReplacer("FIR", "из рейда", "×", " — ", " · ", ". ", "→", ", ").Replace(line)
-	data, err = post("speak", "text/plain; charset=utf-8", []byte(tgClip(clean(line), 175)), voiceWAVMax)
+	line = tgClip(spokenTerms.Replace(line), 480)
+	data, err = post("speak", "text/plain; charset=utf-8", []byte(line), voiceWAVMax)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +149,9 @@ func (s *server) voiceReply(ctx context.Context, id string, input io.Reader) ([]
 	return data, nil
 }
 
-// Speech is a read-only control surface. No model, command execution or side effects.
+var spokenTerms = strings.NewReplacer("FIR", "из рейда", "×", " — ", " · ", ". ", "→", ", ")
+
+// The quick channel never contacts a model.
 func voiceBrief(s State, text string) string {
 	q := strings.ReplaceAll(strings.ToLower(text), "ё", "е")
 	has := func(words ...string) bool {
@@ -207,13 +246,13 @@ func voiceBrief(s State, text string) string {
 	return strings.Join(lines, ". ")
 }
 
-func (cfg radioConfig) requestVoice(ctx context.Context, pcm []byte) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 28*time.Second)
+func (cfg radioConfig) requestVoice(ctx context.Context, pcm []byte, ch speechChannel) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, ch.timeout()+6*time.Second)
 	defer cancel()
 	if cfg.Token == "" || cfg.PortalURL == "" {
 		return nil, errors.New("voice requires a portal and radio token")
 	}
-	u := strings.TrimRight(cfg.PortalURL, "/") + "/api/radio/voice"
+	u := strings.TrimRight(cfg.PortalURL, "/") + "/api/radio/" + string(ch)
 	req, err := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(pcm))
 	if err != nil {
 		return nil, err

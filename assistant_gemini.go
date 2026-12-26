@@ -76,14 +76,16 @@ func configuredGateway() *geminiGateway {
 
 // Keep this boundary independent of State and the PC payload. In particular,
 // neither a provider error nor a reasoning/tool message is a player answer.
-func (g *geminiGateway) complete(ctx context.Context, question, mode, mapName string, guides []Hit) (string, error) {
-	prompt, _ := json.Marshal(map[string]any{
-		"question": question, "mode": mode, "map": mapName, "guides": guides,
-	})
+func (g *geminiGateway) complete(ctx context.Context, question, mode, mapName string, guides []Hit, dialog *radioDialog) (string, error) {
+	fields := map[string]any{"question": question, "mode": mode, "map": mapName, "guides": guides}
+	if dialog != nil {
+		fields["conversation"] = dialog.reserveTurns()
+	}
+	prompt, _ := json.Marshal(fields)
 	body, _ := json.Marshal(map[string]any{
 		"model": g.model,
 		"messages": []map[string]string{
-			{"role": "system", "content": instructions},
+			{"role": "system", "content": responseInstructions(dialog != nil)},
 			{"role": "user", "content": string(prompt)},
 		},
 		"stream": false,

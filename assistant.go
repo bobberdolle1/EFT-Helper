@@ -40,6 +40,7 @@ type assistant struct {
 	fallback   atomic.Pointer[geminiGateway]
 	jobs       chan request
 	last       map[string]time.Time
+	dialogs    radioDialogs
 	day, used  int
 }
 type request struct {
@@ -218,13 +219,13 @@ func (a *assistant) primary(ctx context.Context, id string, payload []byte) (ans
 	return answer{}, false
 }
 
-func primaryPayload(v State, p *Player, query, mapName string, hits []Hit) []byte {
-	// Never send Telegram IDs, cookies, chat logs or a complete database to the model.
+func primaryPayload(v State, p *Player, query, mapName string, hits []Hit, dialog *radioDialog) []byte {
+	// Never send Telegram IDs, cookies, group chats or a complete database to the model.
 	var exits []string
 	for _, e := range v.Raid.Exits {
 		exits = append(exits, e.Name+": "+e.Reason)
 	}
-	b, _ := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"question":   query,
 		"season":     v.Season,
 		"map":        mapName,
@@ -234,7 +235,14 @@ func primaryPayload(v State, p *Player, query, mapName string, hits []Hit) []byt
 		"me":         p.Name,
 		"myNeeds":    p.Needs,
 		"guides":     hits,
-	})
+	}
+	if dialog != nil {
+		fields["voice"] = true
+		fields["conversation"] = dialog.turns
+		fields["route"] = spokenRoute(v.Route)
+		fields["debrief"] = v.After
+	}
+	b, _ := json.Marshal(fields)
 	return b
 }
 
@@ -252,11 +260,19 @@ func withSources(text string, hits []Hit) string {
 }
 
 func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
+	return s.ask(ctx, s.View(id), query, nil)
+}
+
+func (s *server) ask(ctx context.Context, v State, query string, exchange *radioExchange) (string, error) {
+	id := v.Me
+	var dialog *radioDialog
+	if exchange != nil {
+		dialog = exchange.radioDialog
+	}
 	query = clean(query)
 	if !valid(query, 500) {
 		return "", fmt.Errorf("%w: вопрос должен быть от 1 до 500 знаков", errAskInvalid)
 	}
-	v := s.View(id)
 	p := player(v, id)
 	if p == nil {
 		return "", errAccess
@@ -281,8 +297,12 @@ func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
 	if a.used >= 100 {
 		return "", fmt.Errorf("%w: на сегодня исчерпано 100 вопросов отряда", errAskRateLimit)
 	}
-	if now.Sub(a.last[id]) < 8*time.Second {
-		return "", fmt.Errorf("%w: между вопросами нужно 8 секунд", errAskRateLimit)
+	cooldown := 8 * time.Second
+	if dialog != nil {
+		cooldown = 3 * time.Second
+	}
+	if now.Sub(a.last[id]) < cooldown {
+		return "", fmt.Errorf("%w: между вопросами нужно %d секунд", errAskRateLimit, int(cooldown/time.Second))
 	}
 	if a.bridgeBusy.Load() {
 		return "", errAskBusy
@@ -298,7 +318,10 @@ func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
 	var dispatched bool
 	if a.online.Load() {
 		hits := s.evidence(query)
-		payload := primaryPayload(v, p, query, mapName, hits)
+		if dialog != nil {
+			hits = dialog.guides(s, hits, false)
+		}
+		payload := primaryPayload(v, p, query, mapName, hits, dialog)
 		if len(payload) > 24000 {
 			return "", fmt.Errorf("%w: слишком много данных для ответа. Сократи список целей отряда.", errAskInvalid)
 		}
@@ -342,7 +365,10 @@ func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
 	if !dispatched {
 		a.charge(id)
 	}
-	text, err := gateway.complete(ctx, query, v.Season, mapName, hits)
+	if dialog != nil {
+		hits = dialog.guides(s, hits, true)
+	}
+	text, err := gateway.complete(ctx, query, v.Season, mapName, hits, dialog)
 	if err == errGeminiKey {
 		a.fallback.Store(nil)
 		s.notify()
@@ -352,6 +378,9 @@ func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
 	}
 	if text == "" || ctx.Err() != nil {
 		return "", errOffline
+	}
+	if exchange != nil {
+		exchange.reserve = true
 	}
 	return withSources("Gemini (резерв):\n"+text, hits), nil
 }
@@ -433,9 +462,10 @@ func (s *server) control(ctx context.Context, wg *sync.WaitGroup) error {
 							fmt.Fprintln(c, code)
 						}
 					}
-				case trimmed == "voice":
-					c.SetDeadline(time.Now().Add(25 * time.Second))
-					if data, err := s.voiceReply(ctx, s.primaryAdminID(), r); err == nil {
+				case trimmed == "voice" || trimmed == "talk":
+					ch := speechChannel(trimmed)
+					c.SetDeadline(time.Now().Add(ch.timeout() + 3*time.Second))
+					if data, err := s.voiceReply(ctx, s.primaryAdminID(), r, ch); err == nil {
 						c.Write(data)
 					}
 				case trimmed == "events":
@@ -591,7 +621,13 @@ func moderationError(detail string) bool {
 func complete(ctx context.Context, omp, dir string, body []byte) answer {
 	ctx, cancel := context.WithTimeout(ctx, 57*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, omp, "-p", "--model", aiModelName(), "--thinking", "low", "--no-session", "--no-tools", "--no-context-files", "--no-rules", "--no-extensions", "--no-skills", "--offline", "--no-title", "--no-pty", "--no-lsp", "--hide-thinking", "--max-time", "50s", "--system-prompt", instructions)
+	var params struct {
+		Voice bool `json:"voice"`
+	}
+	if json.Unmarshal(body, &params) != nil {
+		return answer{Error: "invalid request"}
+	}
+	cmd := exec.CommandContext(ctx, omp, "-p", "--model", aiModelName(), "--thinking", "low", "--no-session", "--no-tools", "--no-context-files", "--no-rules", "--no-extensions", "--no-skills", "--offline", "--no-title", "--no-pty", "--no-lsp", "--hide-thinking", "--max-time", "50s", "--system-prompt", responseInstructions(params.Voice))
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(string(body))
 	cmd.WaitDelay = time.Second
