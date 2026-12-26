@@ -1,60 +1,38 @@
-# Python
+# Configuration and per-host plans
+.env
+.env.*
+!.env.example
+/docs/EFT_HELPER_2_0.md
+
+# Runtime state and local backups
+/backup/
+/data/
+/logs/
+*.db
+*.db-*
+*.sqlite*
+*.log
+control.sock
+public-url*
+telegram.json
+catalog-*.jsonl
+
+# Build outputs
+/dist/
+/eft-shtab
+/eft-radio
+/EFT-Helper
+*.exe
+*.test
+*.out
+
+# Local tools and editors
+.venv/
 __pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-
-# Virtual environments
-venv/
-env/
-ENV/
-.venv
-
-# IDEs
 .vscode/
 .idea/
 *.swp
-*.swo
-*~
-
-# Environment variables
-.env
-
-# Database
-*.db
-data/*.db
-
-# Logs
-logs/
-*.log
-
-# Poetry
-poetry.lock
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Temporary files
 *.tmp
 *.bak
-*.swp
-
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
+.DS_Store
+Thumbs.db
