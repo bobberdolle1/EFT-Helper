@@ -1,5 +1,5 @@
 [Unit]
-Description=EFT Helper — temporary HTTPS preview for friends
+Description=EFT Helper — HTTPS tunnel for friends (named or quick)
 After=eft-shtab.service
 Wants=eft-shtab.service
 StartLimitIntervalSec=0
@@ -10,10 +10,12 @@ EnvironmentFile=%h/.config/eft-shtab/share-env
 UMask=0077
 ExecStartPre=-/usr/bin/docker rm -f eft-shtab-preview
 ExecStart=%h/.local/bin/eft-share
-ExecStop=-/usr/bin/docker stop -t 3 eft-shtab-preview
-ExecStopPost=/usr/bin/rm -f public-url
+ExecStop=-/usr/bin/docker stop -t 5 eft-shtab-preview
+ExecStopPost=/usr/bin/rm -f public-url public-url.tmp
+TimeoutStopSec=15
 Restart=always
-RestartSec=60
+RestartSec=15
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target
