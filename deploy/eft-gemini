@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Optional, separate from the Telegram bot and its tunnel. Run on the Linux host.
+set -euo pipefail
+umask 077
+base="$HOME/.local/share/eft-gemini"
+config="$HOME/.config/eft-shtab"
+# node:22-bookworm-slim includes util-linux flock -E, required by StateStore.
+image=node@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+version=1.21.0
+integrity='Uyy9sXdfocofsFDJzk8j3KxMd1kTjw0e3Vi9L+AkH7mWX1MRPVq/743voZPN/phWdf+kihrigEGDbCjPC7OCCA=='
+name=eft-gemini
+install -d -m700 "$base" "$base/state" "$config"
+exec 9>"$base/lock"
+flock -n 9 || { echo 'Another setup is running.' >&2; exit 1; }
+cd "$base"
+proxy=$(sed -n 's/^HTTPS_PROXY=socks5h\?:\/\//http:\/\//p' "$config/share-env" | head -1)
+# The gateway accepts HTTP CONNECT, not SOCKS-only listeners. Override for a separate proxy.
+export HTTPS_PROXY=${GEMINI_HTTPS_PROXY-$proxy}
+common=(--init --user "$(id -u):$(id -g)" --read-only --cap-drop=ALL --security-opt=no-new-privileges
+  --memory=192m --cpus=0.5 --pids-limit=64 --tmpfs /tmp:rw,noexec,nosuid,size=12m
+  -v "$base/$version:/app:ro" -v "$base/state:/data" -w /app --entrypoint node
+  -e GATEWAY_DATA_DIR=/data -e GATEWAY_HOST=127.0.0.1 -e GATEWAY_CALLBACK_HOST=127.0.0.1
+  -e GATEWAY_PREFIX_CACHE=0 -e GATEWAY_NATIVE_YOUTUBE=0 -e HTTPS_PROXY -e NO_PROXY=localhost,127.0.0.1)
+cli() { docker run --rm --network=none "${common[@]}" "$image" bin/gemini-gateway "$@"; }
+prepare() {
+  if [[ ! -d $version ]]; then
+    local tmp
+    tmp=$(mktemp -d ./fetch.XXXXXX)
+    curl -fsS --max-time 60 "https://registry.npmjs.org/gemini-app2api/-/gemini-app2api-$version.tgz" -o "$tmp/pkg.tgz"
+    [[ $(openssl dgst -sha512 -binary "$tmp/pkg.tgz" | openssl base64 -A) == "$integrity" ]] || { echo 'Package digest mismatch.' >&2; exit 1; }
+    mkdir "$tmp/app"
+    tar -xzf "$tmp/pkg.tgz" -C "$tmp/app" --no-same-owner --strip-components=1
+    mv "$tmp/app" "$version"
+    rm "$tmp/pkg.tgz"
+    rmdir "$tmp"
+  fi
+  cli init >/dev/null
+  if [[ ! -s client.key ]]; then
+    key=$(cli create-key eft-shtab)
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])' <<<"$key" > client.key.new
+    unset key
+    mv client.key.new client.key
+  fi
+  if [[ ! -s admin.env ]]; then
+    printf 'GATEWAY_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 32)" > admin.env
+  fi
+}
+start() {
+  docker run -d --name "$name" --restart "$1" --network=host --env-file admin.env "${common[@]}" "$image" src/gateway-server.mjs >/dev/null
+  if ! curl -fs --noproxy '*' --retry 5 --retry-connrefused --retry-delay 1 --max-time 3 http://127.0.0.1:18989/health >/dev/null ||
+     [[ $(docker inspect -f '{{.State.Running}}' "$name") != true ]]; then
+    echo 'Local gateway failed its health check.' >&2
+    stop
+    exit 1
+  fi
+}
+stop() { docker stop -t 8 "$name" >/dev/null && docker rm "$name" >/dev/null; }
+case "${1:-}" in
+  prepare)
+    if docker container inspect "$name" >/dev/null 2>&1; then echo 'Existing gateway left unchanged.'; exit 0; fi
+    prepare
+    # Verify the local listener without authenticating or generating any content.
+    start no
+    trap 'stop' EXIT
+    echo 'Gateway ready for optional login. No account requested; stopping.'
+    ;;
+  login)
+    [[ -t 0 ]] || { echo 'Run from your own terminal with ssh -t and forward localhost:18765.' >&2; exit 1; }
+    if docker container inspect "$name" >/dev/null 2>&1; then echo 'Disable the existing gateway first.' >&2; exit 1; fi
+    prepare
+    echo 'Unofficial gateway. Use a separate Google account without personal connectors. Do not share the sign-in link.'
+    docker run --rm -it --network=host "${common[@]}" "$image" bin/gemini-gateway login
+    start unless-stopped
+    if ! curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:18989/ready >/dev/null; then
+      stop
+      echo 'No eligible account. Check your Google sign-in and Gemini terms; reserve not enabled.' >&2
+      exit 1
+    fi
+    printf 'EFT_FALLBACK_URL=http://127.0.0.1:18989/v1/chat/completions\nEFT_FALLBACK_MODEL=gemini-auto\nEFT_FALLBACK_KEY_FILE=%s/client.key\n' "$base" > "$config/gemini.env.new"
+    mv "$config/gemini.env.new" "$config/gemini.env"
+    systemctl --user restart eft-shtab
+    echo 'Reserve connected. To deactivate: eft-gemini disable'
+    ;;
+  disable)
+    if [[ -f $config/gemini.env ]]; then
+      rm "$config/gemini.env"
+      systemctl --user restart eft-shtab
+    fi
+    if docker container inspect "$name" >/dev/null 2>&1; then stop; fi
+    echo 'Reserve disabled. Revoke the Google grant separately if you no longer need it.'
+    ;;
+  *) echo 'Usage: eft-gemini prepare | login | disable' >&2; exit 2 ;;
+esac

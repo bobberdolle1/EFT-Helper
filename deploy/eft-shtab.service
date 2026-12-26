@@ -9,6 +9,7 @@ UMask=0077
 Environment=GOMEMLIMIT=112MiB GOMAXPROCS=2
 Environment=NO_PROXY=status.escapefromtarkov.com,tarkovtracker.org,127.0.0.1,localhost
 EnvironmentFile=%h/.config/eft-shtab/env
+EnvironmentFile=-%h/.config/eft-shtab/gemini.env
 WorkingDirectory=%h/.local/share/eft-shtab
 ExecStartPre=/usr/bin/rm -f %h/.local/share/eft-shtab/control.sock
 ExecStart=%h/.local/bin/eft-shtab

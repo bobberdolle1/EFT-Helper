@@ -66,22 +66,45 @@
           <span class="badge untar">UNTAR S2</span>
         </div>
         <h2>ВХОД БОЙЦА</h2>
-        <p class="muted">Уже в отряде? Отправьте <strong class="mono">/web</strong> боту <a id="bot-link" href="https://t.me/efthelper_bot" target="_blank" rel="noreferrer">@efthelper_bot</a>. Впервые здесь? Попросите у командира приглашение.</p>
-        <div id="tg-auto-note" class="callout untar" hidden>Подключаем через Telegram Mini App…</div>
-        <label>
-          <span>КОД ВХОДА ИЛИ ПРИГЛАШЕНИЕ</span>
-          <input name="code" type="text" autocomplete="one-time-code" maxlength="48" autocapitalize="characters" spellcheck="false" placeholder="Например: A7X9K2..." required>
-        </label>
-        <div id="new-player-wrap" hidden>
-          <label>
-            <span>ПОЗЫВНОЙ <small>только для нового бойца</small></span>
-            <input name="name" type="text" autocomplete="nickname" maxlength="32" placeholder="Позывной в отряде">
-          </label>
+        <div id="tg-entry" class="stack" hidden>
+          <button type="button" id="tg-start" class="primary">Войти через Telegram <svg class="icon"><use href="#arrow"/></svg></button>
+          <p class="muted">Впервые здесь? Откройте приглашение командира в Telegram, затем войдите.</p>
         </div>
-        <button type="button" id="toggle-callsign" class="link">+ Новый боец без Telegram (указать позывной)</button>
+        <div id="tg-pending" class="stack" hidden>
+          <div class="term-head"><span class="term-code">СВЕРЬТЕ НОМЕР</span><time id="tg-ttl" class="mono"></time></div>
+          <div class="tg-pair">
+            <img id="tg-qr" alt="QR для входа через Telegram">
+            <div class="stack">
+              <strong class="mono" id="tg-number"></strong>
+              <p>Откройте бота или наведите камеру на QR. Подтвердите вход, только если номер совпадает.</p>
+            </div>
+          </div>
+          <a id="tg-approve" class="primary" target="_blank" rel="noreferrer">Открыть Telegram <svg class="icon"><use href="#external"/></svg></a>
+          <div class="term-head">
+            <span id="tg-wait" role="status">Ждём подтверждения…</span>
+            <button type="button" id="tg-cancel" class="link">Отмена</button>
+          </div>
+        </div>
         <p class="error" role="alert" id="login-error" hidden></p>
-        <button class="primary" type="submit">ПОДКЛЮЧИТЬСЯ К ШТАБУ <svg class="icon"><use href="#arrow"/></svg></button>
-        <small>Браузер запомнит вход на 30 дней. Не передавайте личный код другим игрокам.</small>
+        <div id="auth-options" class="stack">
+          <button type="button" id="toggle-code" aria-expanded="false" aria-controls="code-entry" hidden>Ввести код или приглашение</button>
+          <div id="code-entry" class="stack">
+            <label>
+              <span>КОД ВХОДА ИЛИ ПРИГЛАШЕНИЕ</span>
+              <input name="code" type="text" autocomplete="one-time-code" maxlength="48" autocapitalize="characters" spellcheck="false" placeholder="Например: A7X9K2..." required>
+            </label>
+            <div id="new-player-wrap" hidden>
+              <label>
+                <span>ПОЗЫВНОЙ <small>только для нового бойца</small></span>
+                <input name="name" type="text" autocomplete="nickname" maxlength="32" placeholder="Позывной в отряде">
+              </label>
+            </div>
+            <button type="button" id="toggle-callsign" class="link">+ Новый боец без Telegram (указать позывной)</button>
+            <button class="primary" type="submit">Войти по коду <svg class="icon"><use href="#arrow"/></svg></button>
+          </div>
+          <small id="bot-note" hidden>Можно открыть Штаб прямо в боте <a id="bot-link" target="_blank" rel="noreferrer"></a>.</small>
+          <small>Вход на 30 дней. Не показывайте другим свой код или QR.</small>
+        </div>
       </form>
     </div>
   </main>
@@ -203,7 +226,7 @@
     </main>
 
     <main id="assistant" class="page" hidden>
-      <div class="kicker">РАДИОКАНАЛ // OMP BRIDGE</div>
+      <div class="kicker">РАДИОКАНАЛ // ОТРЯД</div>
       <h1>РАДИОПОМОЩНИК ИИ</h1>
       <section class="panel stack">
         <p id="ai-status" class="muted"></p>

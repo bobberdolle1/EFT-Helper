@@ -66,6 +66,23 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 	}
 	chat := msg.Chat.ID
 	private := msg.Chat.Type == "private" && chat == actor.ID
+	// Reserved deep links and buttons must never redeem an invitation or
+	// auto-enrol a previously unseen Telegram administrator.
+	if cmd == "start" && strings.HasPrefix(arg, "login_") {
+		if private {
+			b.promptBrowserLogin(ctx, actor.ID, strings.TrimPrefix(arg, "login_"))
+		}
+		return
+	}
+	if strings.HasPrefix(cb.Data, "login:") {
+		if private {
+			b.answerBrowserLogin(ctx, cb)
+		}
+		return
+	}
+	if cmd == "start" && arg == "web" {
+		cmd, arg = "web", ""
+	}
 	if !private {
 		if chat >= 0 || (chat != b.Group && cmd != "bind") {
 			return
@@ -92,7 +109,7 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		if cb.ID != "" {
 			b.answer(ctx, cb.ID, "Сначала активируй приглашение в личке с ботом.")
 		} else if private {
-			b.send(ctx, chat, tgText("Закрытый отряд. Отправь в личке /start код — приглашение от админа или код привязки из портала."))
+			b.send(ctx, chat, tgText(tgInviteHelp))
 		}
 		return
 	}

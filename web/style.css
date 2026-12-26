@@ -398,6 +398,35 @@ details[open] > :not(summary) { margin-top: 8px; }
   padding-inline: 14px;
 }
 
+#tg-start, #tg-approve {
+  display: flex;
+  align-items: center;
+  text-decoration: none;
+  background: #87b7da;
+  color: #0b151c;
+  border: 1px solid #b1d5ef;
+}
+#tg-start:hover, #tg-approve:hover { background: #a4cae5; }
+#toggle-code, #tg-cancel, #toggle-callsign { min-height: 40px; }
+.tg-pair {
+  display: grid;
+  grid-template-columns: minmax(100px, 42%) 1fr;
+  align-items: center;
+  gap: 14px;
+  font-size: .85rem;
+  line-height: 1.4;
+}
+#tg-qr { width: 100%; aspect-ratio: 1; image-rendering: pixelated; }
+#tg-number { font-size: 2rem; color: var(--brass-hi); letter-spacing: .15em; }
+#tg-ttl, #tg-wait { color: #a4c9e6; font-size: .83rem; }
+#tg-pending .term-head:last-child { padding: 0; border: 0; }
+@media (max-width: 480px) {
+  #login { padding-block: 16px; }
+  .splash .serial, .splash .brand { display: none; }
+  .splash { gap: 6px; }
+  .terminal-frame { padding: 16px; }
+}
+
 /* ================= COMPACT TACTICAL TOP BAR ================= */
 .top {
   display: flex;

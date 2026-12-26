@@ -29,16 +29,18 @@ const instructions = `Ты рейдовый помощник русскоязы�
 var (
 	errOffline      = errors.New("Связи с ИИ нет. Справочник и план рейда работают без него.")
 	errAskInvalid   = errors.New("Некорректный вопрос")
+	errAskBusy      = errors.New("Помощник отвечает другому игроку. Попробуй через несколько секунд.")
 	errAskRateLimit = errors.New("Слишком частые запросы к помощнику")
 )
 
 type assistant struct {
-	mu        sync.Mutex
-	online    atomic.Bool
-	busy      atomic.Bool
-	jobs      chan request
-	last      map[string]time.Time
-	day, used int
+	mu         sync.Mutex // serializes the whole question, including failover
+	online     atomic.Bool
+	bridgeBusy atomic.Bool // a dispatched job can outlive its caller
+	fallback   atomic.Pointer[geminiGateway]
+	jobs       chan request
+	last       map[string]time.Time
+	day, used  int
 }
 type request struct {
 	payload []byte
@@ -81,6 +83,10 @@ func guidePhrase(words []string) string {
 }
 
 func (s *server) evidence(query string) []Hit {
+	return s.findEvidence(query, s.Search)
+}
+
+func (s *server) findEvidence(query string, search func(string) []Hit) []Hit {
 	split := func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '-' }
 	words := strings.FieldsFunc(strings.ToLower(query), split)
 	if len(words) > 1 {
@@ -100,7 +106,7 @@ func (s *server) evidence(query string) []Hit {
 			return []Hit{best}
 		}
 	}
-	hits := s.Search(query)
+	hits := search(query)
 	if len(hits) > 0 || len(words) < 2 {
 		return hits[:min(len(hits), 3)]
 	}
@@ -118,7 +124,7 @@ func (s *server) evidence(query string) []Hit {
 		return utf8.RuneCountInString(y) - utf8.RuneCountInString(x)
 	})
 	for _, term := range terms[:min(len(terms), 8)] {
-		for _, h := range s.Search(term) {
+		for _, h := range search(term) {
 			if strings.Contains(catalogKey(h.Title), term) && !slices.Contains(hits, h) {
 				hits = append(hits, h)
 				break
@@ -129,6 +135,72 @@ func (s *server) evidence(query string) []Hit {
 		}
 	}
 	return hits
+}
+
+func (a *assistant) available() bool {
+	return a.online.Load() || a.fallback.Load() != nil
+}
+
+func (a *assistant) charge(id string) {
+	a.used++
+	a.last[id] = time.Now()
+}
+
+// Only the bridge can release an accepted job. On cancellation or failover
+// it still has to drain that answer before a different player can ask.
+func (a *assistant) primary(ctx context.Context, id string, payload []byte) (answer, bool) {
+	if ctx.Err() != nil {
+		return answer{}, false
+	}
+	req := request{payload, make(chan answer, 1)}
+	a.bridgeBusy.Store(true)
+	select {
+	case a.jobs <- req:
+		a.charge(id)
+		select {
+		case ans := <-req.done:
+			return ans, true
+		case <-ctx.Done():
+			return answer{}, true
+		}
+	case <-time.After(2 * time.Second):
+	case <-ctx.Done():
+	}
+	a.bridgeBusy.Store(false)
+	return answer{}, false
+}
+
+func primaryPayload(v State, p *Player, query, mapName string, hits []Hit) []byte {
+	// Never send Telegram IDs, cookies, chat logs or a complete database to the model.
+	var exits []string
+	for _, e := range v.Raid.Exits {
+		exits = append(exits, e.Name+": "+e.Reason)
+	}
+	b, _ := json.Marshal(map[string]any{
+		"question":   query,
+		"season":     v.Season,
+		"map":        mapName,
+		"raidActive": v.Raid.Active,
+		"plan":       v.Plan,
+		"exits":      exits,
+		"me":         p.Name,
+		"myNeeds":    p.Needs,
+		"guides":     hits,
+	})
+	return b
+}
+
+func withSources(text string, hits []Hit) string {
+	var urls []string
+	for _, h := range hits {
+		if strings.HasPrefix(h.URL, "https://") && !slices.Contains(urls, h.URL) {
+			urls = append(urls, h.URL)
+		}
+	}
+	if len(urls) > 0 {
+		text += "\n\nДля сверки:\n" + strings.Join(urls, "\n")
+	}
+	return text
 }
 
 func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
@@ -142,96 +214,92 @@ func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
 		return "", errAccess
 	}
 	a := &s.ai
-	if !a.online.Load() {
+	if !a.available() || ctx.Err() != nil {
 		return "", errOffline
 	}
-	// Check quota/cooldown BEFORE acquiring busy (without mutating quota yet!).
+	if !a.mu.TryLock() {
+		return "", errAskBusy
+	}
+	defer a.mu.Unlock()
 	now := time.Now()
-	a.mu.Lock()
 	if a.day != now.YearDay() {
 		a.day = now.YearDay()
 		a.used = 0
 		a.last = map[string]time.Time{}
 	}
 	if a.used >= 100 {
-		a.mu.Unlock()
 		return "", fmt.Errorf("%w: на сегодня исчерпано 100 вопросов отряда", errAskRateLimit)
 	}
-	if a.last != nil && now.Sub(a.last[id]) < 8*time.Second {
-		a.mu.Unlock()
+	if now.Sub(a.last[id]) < 8*time.Second {
 		return "", fmt.Errorf("%w: между вопросами нужно 8 секунд", errAskRateLimit)
 	}
-	a.mu.Unlock()
-
-	hits := s.evidence(query)
-	// Never send Telegram IDs, cookies, chat logs or a complete database to the model.
-	var exits []string
-	for _, e := range v.Raid.Exits {
-		exits = append(exits, e.Name+": "+e.Reason)
+	if a.bridgeBusy.Load() {
+		return "", errAskBusy
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, 65*time.Second)
+	defer cancel()
 	mapName := v.Raid.Map
 	if loc := s.Catalog().location(v.Raid.Map); loc != nil {
 		mapName = loc.Name
 	}
-	b, _ := json.Marshal(map[string]any{
-		"question":   query,
-		"season":     v.Season,
-		"map":        mapName,
-		"raidActive": v.Raid.Active,
-		"plan":       v.Plan,
-		"exits":      exits,
-		"me":         p.Name,
-		"myNeeds":    p.Needs,
-		"guides":     hits,
-	})
-	if len(b) > 24000 {
-		return "", fmt.Errorf("%w: слишком много данных для ответа. Сократи список целей отряда.", errAskInvalid)
-	}
-
-	// Acquire bridge slot only after payload validates. Release is owned by
-	// serveBridge once accepted (preventing busy desync if the caller cancels!).
-	if !a.busy.CompareAndSwap(false, true) {
-		return "", errors.New("Помощник отвечает другому игроку. Попробуй через несколько секунд.")
-	}
-	req := request{b, make(chan answer, 1)}
-	ctx, cancel := context.WithTimeout(ctx, 65*time.Second)
-	defer cancel()
-	select {
-	case a.jobs <- req:
-		// Dispatched: charge quota/cooldown now; serveBridge owns a.busy.Store(false).
-		a.mu.Lock()
-		if a.last == nil {
-			a.last = map[string]time.Time{}
+	gateway := a.fallback.Load()
+	var dispatched bool
+	if a.online.Load() {
+		hits := s.evidence(query)
+		payload := primaryPayload(v, p, query, mapName, hits)
+		if len(payload) > 24000 {
+			return "", fmt.Errorf("%w: слишком много данных для ответа. Сократи список целей отряда.", errAskInvalid)
 		}
-		a.used++
-		a.last[id] = time.Now()
-		a.mu.Unlock()
-	case <-time.After(2 * time.Second):
-		a.busy.Store(false)
-		return "", errOffline
-	case <-ctx.Done():
-		a.busy.Store(false)
-		return "", errOffline
-	}
-	select {
-	case <-ctx.Done():
-		return "", errOffline
-	case ans := <-req.done:
-		if ans.Error != "" || ans.Text == "" {
+		primaryCtx := ctx
+		if gateway != nil {
+			// Leave time for one reserve attempt, even under a shorter caller deadline.
+			deadline, _ := ctx.Deadline()
+			var stop context.CancelFunc
+			primaryCtx, stop = context.WithTimeout(ctx, time.Until(deadline)*2/3)
+			defer stop()
+		}
+		var ans answer
+		ans, dispatched = a.primary(primaryCtx, id, payload)
+		if ctx.Err() != nil {
+			return "", errOffline
+		}
+		if ans.Error == "" && strings.TrimSpace(ans.Text) != "" {
+			return withSources(ans.Text, hits), nil
+		}
+		if moderationError(ans.Error) {
+			return "", errors.New("Модель отклонила вопрос.")
+		}
+		if gateway == nil && dispatched {
 			return "", errors.New("Модель не ответила. Проверь вход в OMP на основном ПК.")
 		}
-		text := ans.Text
-		var urls []string
-		for _, h := range hits {
-			if strings.HasPrefix(h.URL, "https://") && !slices.Contains(urls, h.URL) {
-				urls = append(urls, h.URL)
-			}
-		}
-		if len(urls) > 0 {
-			text += "\n\nДля сверки:\n" + strings.Join(urls, "\n")
-		}
-		return text, nil
 	}
+	if gateway == nil || ctx.Err() != nil {
+		return "", errOffline
+	}
+	// Never reuse primary hits: Search also matches squad members' needs.
+	hits := s.findEvidence(query, func(q string) []Hit {
+		normalized := norm(q)
+		if normalized == "" {
+			return nil
+		}
+		return s.searchCatalog(q, normalized, nil)
+	})
+	if ctx.Err() != nil {
+		return "", errOffline
+	}
+	if !dispatched {
+		a.charge(id)
+	}
+	text, unauthorized := gateway.complete(ctx, query, v.Season, mapName, hits)
+	if unauthorized {
+		a.fallback.Store(nil)
+		s.notify()
+	}
+	if text == "" || ctx.Err() != nil {
+		return "", errOffline
+	}
+	return withSources("Gemini (резерв):\n"+text, hits), nil
 }
 
 func (s *server) primaryAdminID() string {
@@ -266,6 +334,7 @@ func (s *server) control(ctx context.Context, wg *sync.WaitGroup) error {
 		_ = os.Chmod(path, 0600)
 	}
 	s.ai.jobs = make(chan request)
+	s.ai.fallback.Store(configuredGateway())
 	go func() {
 		<-ctx.Done()
 		l.Close()
@@ -356,14 +425,13 @@ func (s *server) serveSocketEvents(ctx context.Context, r io.Reader, w io.Writer
 	}
 }
 
-func (s *server) serveBridge(ctx context.Context, r io.Reader, w io.Writer) {
+func (s *server) serveBridge(ctx context.Context, r io.Reader, w net.Conn) {
 	a := &s.ai
 	if !a.online.CompareAndSwap(false, true) {
 		return
 	}
 	defer func() {
 		a.online.Store(false)
-		a.busy.Store(false)
 		s.notify()
 	}()
 	s.notify()
@@ -392,25 +460,19 @@ func (s *server) serveBridge(ctx context.Context, r io.Reader, w io.Writer) {
 		case <-responses:
 			return // disconnected or unsolicited data
 		case job := <-a.jobs:
-			if _, err := w.Write(append(job.payload, '\n')); err != nil {
-				job.done <- answer{}
-				a.busy.Store(false)
-				return
-			}
-			select {
-			case ans, ok := <-responses:
-				job.done <- ans
-				a.busy.Store(false)
-				if !ok {
-					return
+			var ans answer
+			var ok bool
+			w.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if _, err := w.Write(append(job.payload, '\n')); err == nil {
+				select {
+				case ans, ok = <-responses:
+				case <-time.After(62 * time.Second):
+				case <-ctx.Done():
 				}
-			case <-time.After(62 * time.Second):
-				job.done <- answer{}
-				a.busy.Store(false)
-				return
-			case <-ctx.Done():
-				job.done <- answer{}
-				a.busy.Store(false)
+			}
+			a.bridgeBusy.Store(false)
+			job.done <- ans
+			if !ok {
 				return
 			}
 		}
@@ -454,6 +516,17 @@ func relay(dir, protocol string) error {
 	return err
 }
 
+// Carry refusals over the private protocol without exposing CLI diagnostics.
+func moderationError(detail string) bool {
+	detail = strings.ToLower(detail)
+	for _, marker := range []string{"moderation", "content_filter", "content filter", "policy", "safety", "refusal", "blocked", "отклонён"} {
+		if strings.Contains(detail, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // This is the only program launched on behalf of a question. Neither its
 // arguments nor its working directory are supplied by the squad.
 func complete(ctx context.Context, omp, dir string, body []byte) answer {
@@ -465,14 +538,22 @@ func complete(ctx context.Context, omp, dir string, body []byte) answer {
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && (moderationError(string(exit.Stderr)) || moderationError(string(out))) {
+			return answer{Error: "moderation"}
+		}
 		log.Printf("OMP failed: %v", err)
 		return answer{Error: "model unavailable"}
 	}
-	text := []rune(strings.TrimSpace(string(out)))
-	if len(text) > 2300 {
-		text = append(text[:2299], '…')
+	return answer{Text: shortAnswer(string(out))}
+}
+
+func shortAnswer(text string) string {
+	text = strings.TrimSpace(text)
+	if utf8.RuneCountInString(text) > 2300 {
+		return string([]rune(text)[:2299]) + "…"
 	}
-	return answer{Text: string(text)}
+	return text
 }
 
 func bridge(ctx context.Context, host string) error {

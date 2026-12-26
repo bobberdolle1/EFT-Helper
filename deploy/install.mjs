@@ -1,4 +1,4 @@
-// Safe atomic installer for EFT Helper v2.1.
+// Installer for EFT Helper.
 // Usage:
 //   node deploy/install.mjs user@host http://LAN-IP:8765 [socks5h://host:port] [--share] [--skip-build] [--public-url https://...]
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -74,10 +74,24 @@ if (!/^[\w./:@-]+$/.test(CLOUDFLARED_IMAGE)) {
   throw Error('Invalid CLOUDFLARED_IMAGE in .env');
 }
 
-const portalUrl = (cliPublicUrl || dotEnv.PORTAL_URL || address).trim();
+// A server-managed connector keeps Cloudflare credentials off the build PC.
+const serverPortal = execFileSync('ssh', ['-oBatchMode=yes', '-oConnectTimeout=10', host,
+  `cd .config/eft-shtab 2>/dev/null || exit 0
+if test -s tunnel.env; then
+  echo named
+  if test -f env; then sed -n 's/^PORTAL_URL=//p' env; fi
+fi`], {encoding: 'utf8'}).trim().split('\n');
+const serverTunnel = serverPortal[0] === 'named';
+if (serverTunnel && CLOUDFLARED_TUNNEL_TOKEN) {
+  throw Error('Tunnel managed on server; remove the duplicate token from local .env.');
+}
+const portalUrl = (cliPublicUrl || dotEnv.PORTAL_URL || serverPortal[1] || address).trim();
 const parsedPortal = new URL(portalUrl);
-if (parsedPortal.protocol !== 'http:' && parsedPortal.protocol !== 'https:') {
-  throw Error('PORTAL_URL must use http:// or https://');
+if (!['http:', 'https:'].includes(parsedPortal.protocol) || parsedPortal.origin !== portalUrl.replace(/\/$/, '')) {
+  throw Error('PORTAL_URL must be an HTTP(S) origin without credentials or a path');
+}
+if ((serverTunnel || CLOUDFLARED_TUNNEL_TOKEN) && parsedPortal.protocol !== 'https:') {
+  throw Error('Specify --public-url https://... for a named tunnel.');
 }
 
 const mergeNoProxy = (base, extra = []) => {
@@ -96,7 +110,7 @@ const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: 'inherit'
 
 if (!skipBuild) {
   console.log('==> [1/6] Checking scripts, running go test -race ./... and go vet ./...');
-  for (const script of ['web/app.js', 'web/map.js', 'web/atlas-data.js', 'deploy/install.mjs']) {
+  for (const script of ['web/app.js', 'web/map.js', 'web/atlas-data.js', 'deploy/install.mjs', 'deploy/edge.mjs']) {
     run(process.execPath, ['--check', script]);
   }
   run('go', ['test', '-race', './...']);
@@ -193,10 +207,12 @@ run('scp', ['-q', '-oBatchMode=yes', 'dist/eft-shtab', `${host}:.local/bin/eft-s
 ssh('umask 022; tr -d "\\r" > .config/systemd/user/eft-shtab.service.new && mv .config/systemd/user/eft-shtab.service.new .config/systemd/user/eft-shtab.service', readFileSync('deploy/eft-shtab.service'));
 ssh(updateShare('.config/systemd/user/eft-share.service'), readFileSync('deploy/eft-share.service', 'utf8').replaceAll('\r', ''));
 ssh(updateShare('.local/bin/eft-share') + '\nchmod 700 .local/bin/eft-share', readFileSync('deploy/eft-share', 'utf8').replaceAll('\r', ''));
+ssh('set -eu; umask 077; cat > .local/bin/eft-gemini.new; chmod 700 .local/bin/eft-gemini.new; mv .local/bin/eft-gemini.new .local/bin/eft-gemini',
+    readFileSync('deploy/eft-gemini', 'utf8').replaceAll('\r', ''));
 
 console.log('==> [5/6] Activating release and polling /healthz (with automatic rollback)...');
 const healthUrlLan = `http://${listenUrl.host}/healthz`;
-const shareEnabled = share || Boolean(CLOUDFLARED_TUNNEL_TOKEN);
+const shareEnabled = share || serverTunnel || Boolean(CLOUDFLARED_TUNNEL_TOKEN);
 
 ssh(`set -eu
 chmod 700 .local/bin/eft-shtab.new
@@ -236,9 +252,9 @@ fi
 
 echo "Health check passed."
 ${shareEnabled ? `systemctl --user enable eft-share
-if [ -e .config/eft-shtab/restart-share ]; then
+if [ -e .config/eft-shtab/restart-share ] || { [ -s .config/eft-shtab/tunnel.env ] && [ -f .local/share/eft-shtab/public-url ]; }; then
   systemctl --user restart eft-share
-  rm .config/eft-shtab/restart-share
+  rm -f .config/eft-shtab/restart-share
 else
   systemctl --user start eft-share
 fi` : 'systemctl --user disable --now eft-share'}

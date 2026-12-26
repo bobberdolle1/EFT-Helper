@@ -283,7 +283,18 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 			}
 		}
 	}
+	// A stable bot link keeps private sign-in codes and changing tunnel URLs
+	// out of group cards, and also works without an HTTPS Mini App.
+	open := tgButton{Text: "Вход в Штаб", URL: "https://t.me/" + b.botUsername() + "?start=web"}
 	p := tgPanel{}
+	if !group {
+		if portal := strings.TrimRight(b.portalURL(), "/"); strings.HasPrefix(portal, "https://") {
+			open.Text = "Вход на ПК"
+			p.rows = append(p.rows, []tgButton{{Text: "Открыть Штаб", WebApp: &tgWebApp{URL: portal}}, open})
+		} else {
+			p.rows = append(p.rows, []tgButton{open})
+		}
+	}
 	if !s.Raid.Active {
 		p.row(s, "Иду", "join", "Пропускаю", "skip")
 		p.row(s, "Готов", "ready", "Не готов", "wait")
@@ -356,6 +367,8 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 		}
 	}
 	if group {
+		// Keep the group keyboard compact alongside readiness / hostility.
+		p.rows[1] = append(p.rows[1], open)
 		text.WriteString("\n\n/search · /status · /cultist · /plan · /loot · /undo · /help\nЛичные кнопки: /raid в личке с ботом.")
 	} else {
 		me := tgPlayer(s)

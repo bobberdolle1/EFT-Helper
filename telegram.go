@@ -395,6 +395,14 @@ func (b *tgBot) menu(ctx context.Context) {
 		{"command": "help", "description": "Справка по командам"},
 	}
 	b.call(ctx, "setMyCommands", tgParams{"scope": tgParams{"type": "all_group_chats"}, "commands": groupCommands}, nil)
+	// Only pin a configured stable HTTPS URL; Quick Tunnel URLs can rotate.
+	menu := tgParams{"type": "commands"}
+	if strings.HasPrefix(b.portal, "https://") {
+		menu = tgParams{"type": "web_app", "text": "Штаб", "web_app": tgWebApp{URL: b.portalURL()}}
+	}
+	if res := b.call(ctx, "setChatMenuButton", tgParams{"menu_button": menu}, nil); !res.OK {
+		log.Printf("Telegram: не удалось настроить кнопку Штаба (код %d)", res.Code)
+	}
 }
 
 func (b *tgBot) portalURL() string { return portalLink(b.portal, filepath.Dir(b.path)) }

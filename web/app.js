@@ -354,7 +354,7 @@ $('ai-pill').onclick = () => {
     navigate('assistant');
   } else {
     show('РАДИОПОМОЩНИК ИИ ОФЛАЙН',
-      text('Мост OMP на основном ПК сейчас не подключён. Весь штаб, карты, квесты и справочник работают без ИИ.'),
+      text('Нет связи с помощником. Карты, задания и справочник работают без ИИ.'),
       row(
         button('Быстрый поиск «Брать?»', 'search', () => { modal.close(); openQuickSearch(); }, 'primary'),
         button('Открыть вкладку ИИ', 'radio', () => { modal.close(); navigate('assistant'); })
@@ -363,14 +363,122 @@ $('ai-pill').onclick = () => {
   }
 };
 
-// ================= ZERO-FRICTION BOOT & AUTH =================
+let telegramLogin = false;
+let approval;
+function loginError(message) {
+  $('login-error').textContent = message;
+  $('login-error').hidden = !message;
+}
+function showCodeEntry(visible) {
+  $('code-entry').hidden = !visible;
+  $('auth').elements.code.disabled = !visible;
+  $('toggle-code').setAttribute('aria-expanded', String(visible));
+  $('toggle-code').textContent = visible ? 'Скрыть ввод кода' : 'Ввести код или приглашение';
+}
+$('toggle-code').onclick = () => {
+  showCodeEntry($('code-entry').hidden);
+  if (!$('code-entry').hidden) $('auth').elements.code.focus();
+};
+
+function stopApproval(message = '') {
+  clearTimeout(approval?.timer);
+  clearInterval(approval?.clock);
+  approval = null;
+  $('tg-qr').removeAttribute('src');
+  $('tg-approve').removeAttribute('href');
+  $('tg-pending').hidden = true;
+  $('tg-entry').hidden = !telegramLogin;
+  $('auth-options').hidden = false;
+  loginError(message);
+}
+async function checkApproval(request) {
+  if (approval !== request || request.polling || request.cancelling) return;
+  clearTimeout(request.timer);
+  request.polling = true;
+  try {
+    const reply = await api('auth/browser/status', {}, AbortSignal.timeout(7000));
+    if (approval !== request) return;
+    if (request.cancelling) return;
+    if (reply.status === 'approved') {
+      stopApproval();
+      await start(reply.state).catch(bootError);
+      return;
+    }
+    if (reply.status !== 'pending') {
+      stopApproval(reply.status === 'denied' ? 'Вход отклонён в Telegram.' : 'Срок входа истёк. Запросите новый QR.');
+      return;
+    }
+    $('tg-wait').textContent = 'Ждём подтверждения…';
+  } catch (err) {
+    if (approval !== request) return;
+    if (err.status) return stopApproval(err.message);
+    $('tg-wait').textContent = 'Восстанавливаем связь…';
+  } finally {
+    request.polling = false;
+  }
+  request.timer = setTimeout(() => checkApproval(request), document.hidden ? 5000 : 1600);
+}
+document.addEventListener('visibilitychange', () => {
+  if (approval && !document.hidden) checkApproval(approval);
+});
+
+$('tg-start').onclick = async () => {
+  const button = $('tg-start');
+  button.disabled = true;
+  $('auth-options').hidden = true;
+  loginError('');
+  try {
+    const challenge = await api('auth/browser/start', {}, AbortSignal.timeout(10000));
+    const request = approval = {until: Date.now() + challenge.expiresIn * 1000};
+    $('tg-number').textContent = challenge.check;
+    $('tg-qr').src = challenge.qr;
+    $('tg-approve').href = challenge.url;
+    $('tg-entry').hidden = true;
+    $('tg-pending').hidden = false;
+    $('tg-wait').textContent = 'Ждём подтверждения…';
+    const tick = () => {
+      const t = Math.ceil((request.until - Date.now()) / 1000);
+      if (t <= 0) return stopApproval('Срок входа истёк. Запросите новый QR.');
+      $('tg-ttl').textContent = `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
+    };
+    request.clock = setInterval(tick, 1000);
+    tick();
+    request.timer = setTimeout(() => checkApproval(request), 1600);
+    $('tg-approve').focus();
+  } catch (err) {
+    stopApproval(err.message);
+  } finally {
+    button.disabled = false;
+  }
+};
+$('tg-cancel').onclick = async () => {
+  const button = $('tg-cancel');
+  const current = approval;
+  current.cancelling = true;
+  clearTimeout(current.timer);
+  button.disabled = true;
+  try {
+    await api('auth/browser/cancel', {}, AbortSignal.timeout(7000));
+    if (current === approval) stopApproval();
+  } catch (err) {
+    if (current === approval) {
+      current.cancelling = false;
+      loginError(err.message);
+      checkApproval(current);
+    }
+  } finally {
+    button.disabled = false;
+  }
+};
 async function start(next) {
   $('boot').hidden = $('login').hidden = true;
   if (!next) {
     $('login').hidden = false;
     const link = $('bot-link');
-    link.href = botLink();
+    link.href = botLink('web');
     link.textContent = '@' + botUsername;
+    $('tg-entry').hidden = $('bot-note').hidden = $('toggle-code').hidden = !telegramLogin;
+    showCodeEntry(!telegramLogin);
     return;
   }
   catalog = await api('catalog');
@@ -407,6 +515,7 @@ async function boot() {
     }
     const info = await api('me');
     if (info?.botUsername) botUsername = info.botUsername;
+    telegramLogin = !!info?.telegramMiniApp && !!info?.botUsername;
     if (info?.authenticated && info.state) {
       await start(info.state);
       return;
@@ -427,9 +536,7 @@ async function boot() {
       }
     }
 
-    if (tgInit && info?.telegramMiniApp) {
-      await start(null);
-      $('tg-auto-note').hidden = false;
+    if (tgInit && telegramLogin) {
       try {
         window.Telegram?.WebApp?.ready?.();
         window.Telegram?.WebApp?.expand?.();
@@ -439,9 +546,8 @@ async function boot() {
           return;
         }
       } catch (err) {
-        $('tg-auto-note').hidden = true;
-        $('login-error').textContent = err.message || 'Telegram-аккаунт ещё не в отряде. Введите код приглашения.';
-        $('login-error').hidden = false;
+        await start(null);
+        loginError(err.message || 'Откройте приглашение командира в Telegram.');
         return;
       }
     }
@@ -464,6 +570,7 @@ $('toggle-callsign').onclick = () => {
 $('auth').onsubmit = async e => {
   e.preventDefault();
   const f = e.target, submit = f.querySelector('button[type="submit"]');
+  if (approval || f.elements.code.disabled) return;
   $('login-error').hidden = true;
   submit.disabled = true;
   try {
@@ -498,7 +605,7 @@ function render() {
   if (page === 'assistant') {
     $('ask').hidden = !state.ai;
     $('ai-status').textContent = state.ai
-      ? 'Канал OMP активен. Не передавайте пароли и коды доступа. Условия рейда всегда сверяйте в клиенте.'
+      ? 'Вопрос отправится в Codex или настроенный резервный сервис. Не отправляйте пароли и коды. Условия рейда сверяйте в игре.'
       : 'Радиомост ИИ сейчас отключён. Поиск по предметам, бартерам, крафтам и квестам работает локально в справочнике.';
   }
 }

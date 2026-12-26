@@ -65,27 +65,28 @@ const (
 // commit; Telegram bindings, web sessions, radio tokens, and tracker tokens never
 // enter the shared JSON.
 type server struct {
-	mu           sync.RWMutex
-	db           *sql.DB
-	dir          string
-	botToken     string
-	botUsername  string
-	portalURL    string
-	cat          Catalog
-	idx          *index
-	admins       map[int64]bool
-	owners       map[string]bool
-	state        State
-	raw          []byte
-	changed      chan struct{}
-	ai           assistant
-	undoActors   map[string]bool
-	multiInvites int
-	radioSeen    map[string]time.Time
-	radioRaidTS  map[string]int64
-	trackerSet   map[string]bool
-	lastBackup   time.Time
-	lastBackRev  int64
+	mu            sync.RWMutex
+	db            *sql.DB
+	dir           string
+	botToken      string
+	botUsername   string
+	portalURL     string
+	cat           Catalog
+	idx           *index
+	admins        map[int64]bool
+	owners        map[string]bool
+	state         State
+	raw           []byte
+	changed       chan struct{}
+	ai            assistant
+	browserLogins browserLogins
+	undoActors    map[string]bool
+	multiInvites  int
+	radioSeen     map[string]time.Time
+	radioRaidTS   map[string]int64
+	trackerSet    map[string]bool
+	lastBackup    time.Time
+	lastBackRev   int64
 	// Track per-player revision so double-submit of non-idempotent settle/settle_all
 	// by the SAME player from two devices is caught, while another teammate's edit
 	// NEVER blocks your settle!
@@ -328,7 +329,7 @@ func (s *server) viewLocked(id string) State {
 	if v.Admin {
 		v.HasMultiInvite = s.multiInvites > 0
 	}
-	v.AI = s.ai.online.Load()
+	v.AI = s.ai.available()
 	v.Season = s.idx.Notice()
 	// Clone players slice before enriching ephemeral per-player badges (radioOnline, trackerLinked).
 	now := time.Now()
@@ -1558,7 +1559,7 @@ func (s *server) Status(ctx context.Context) StatusInfo {
 		}
 	}
 	seasonNotice := s.idx.Notice()
-	aiOnline := s.ai.online.Load()
+	aiOnline := s.ai.available()
 	s.mu.RUnlock()
 
 	mode := "local"

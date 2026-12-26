@@ -181,6 +181,11 @@ func (s *server) Search(query string) []Hit {
 			result = append(result, Hit{Title: n.Item + " → " + p.Name, Text: text})
 		}
 	}
+	return s.searchCatalog(query, q, result)
+}
+
+// Server-side model fallbacks may use public guides, never player requests.
+func (s *server) searchCatalog(query, q string, result []Hit) []Hit {
 	ranked := s.idx.Search(query)
 	var secondary []Hit
 	for _, g := range s.Catalog().Guides {
@@ -333,14 +338,17 @@ func (l *ipLimiter) allow(ip string) bool {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.entries) > 2048 {
-		for k, e := range l.entries {
-			if now.After(e.until) {
+	e, known := l.entries[ip]
+	if !known && len(l.entries) >= 2048 {
+		for k, entry := range l.entries {
+			if now.After(entry.until) {
 				delete(l.entries, k)
 			}
 		}
+		if len(l.entries) >= 2048 {
+			return false
+		}
 	}
-	e := l.entries[ip]
 	if now.After(e.until) {
 		l.entries[ip] = rateEntry{count: 1, until: now.Add(l.window)}
 		return true
@@ -424,6 +432,7 @@ func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	loginLimiter := newIPLimiter(12, time.Minute)
 	radioLimiter := newIPLimiter(180, time.Minute)
+	s.browserLoginRoutes(mux, loginLimiter)
 
 	root, _ := fs.Sub(web, "web")
 	static := http.FileServerFS(root)
@@ -842,7 +851,7 @@ func (s *server) changes(w http.ResponseWriter, r *http.Request, id string) {
 	s.mu.RLock()
 	changed, current := s.changed, s.state.Revision
 	s.mu.RUnlock()
-	if current == rev && ai == s.ai.online.Load() {
+	if current == rev && ai == s.ai.available() {
 		select {
 		case <-r.Context().Done():
 			return

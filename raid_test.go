@@ -793,11 +793,14 @@ func TestPortalLinkFlexibleDomains(t *testing.T) {
 	if got := portalLink("http://localhost:8765", dir); got != "https://helper.tail1234.ts.net" {
 		t.Fatalf("custom https public-url rejected: %s", got)
 	}
+	if got := portalLink("https://shtab.example.com/", dir); got != "https://shtab.example.com" {
+		t.Fatalf("configured HTTPS shadowed by old address: %s", got)
+	}
 	// Rejects URLs with embedded credentials.
 	if err := os.WriteFile(filepath.Join(dir, "public-url"), []byte("https://user:pass@evil.example/"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := portalLink("https://safe.example", dir); got != "https://safe.example" {
+	if got := portalLink("http://localhost:8765", dir); got != "http://localhost:8765" {
 		t.Fatalf("accepted URL with userinfo: %s", got)
 	}
 }

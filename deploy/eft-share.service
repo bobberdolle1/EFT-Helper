@@ -7,6 +7,7 @@ StartLimitIntervalSec=0
 [Service]
 WorkingDirectory=%h/.local/share/eft-shtab
 EnvironmentFile=%h/.config/eft-shtab/share-env
+EnvironmentFile=-%h/.config/eft-shtab/tunnel.env
 UMask=0077
 ExecStartPre=-/usr/bin/docker rm -f eft-shtab-preview
 ExecStart=%h/.local/bin/eft-share

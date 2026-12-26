@@ -25,7 +25,9 @@ jobs:
           node --check web/map.js
           node --check web/atlas-data.js
           node --check deploy/install.mjs
+          node --check deploy/edge.mjs
           bash -n deploy/eft-share
+          bash -n deploy/eft-gemini
       - name: Test squad server
         run: go test ./...
       - name: Build Linux server and Windows bridge

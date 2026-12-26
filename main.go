@@ -26,19 +26,19 @@ func env(key, def string) string {
 	return def
 }
 
-// portalLink resolves the portal URL:
-//  1. If a `public-url` file exists in dir (written by eft-share) and contains a
-//     valid http(s) URL without embedded credentials, return it.
-//  2. Otherwise return fallback (PORTAL_URL, supporting named Cloudflare tunnels,
-//     Tailscale Serve/Funnel, custom HTTPS domains, and LAN URLs).
+// A configured public origin must never be shadowed by a stale Quick Tunnel.
 func portalLink(fallback, dir string) string {
+	if strings.HasPrefix(fallback, "https://") {
+		return strings.TrimRight(fallback, "/")
+	}
 	data, err := os.ReadFile(filepath.Join(dir, "public-url"))
 	if err != nil {
 		return fallback
 	}
 	link := strings.TrimSpace(string(data))
 	u, err := url.Parse(link)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
+		u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return fallback
 	}
 	return strings.TrimRight(link, "/")
@@ -222,7 +222,7 @@ func run(ctx context.Context) error {
 	return err
 }
 
-const appVersion = "2.2.0"
+const appVersion = "2.3.0"
 const userAgent = "Shtab/" + appVersion
 
 func main() {

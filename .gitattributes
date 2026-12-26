@@ -3,5 +3,6 @@
 go.mod text eol=lf
 go.sum text eol=lf
 deploy/eft-share text eol=lf
+deploy/eft-gemini text eol=lf
 *.service text eol=lf
 *.webp binary
