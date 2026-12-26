@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -135,6 +136,60 @@ func TestRadioDialogGeminiOnlyGetsOwnTurns(t *testing.T) {
 	if strings.Contains(first+next, "PRIVATE") || !strings.Contains(next, "где искать воду") || !strings.Contains(next, "общежитии") {
 		t.Fatalf("reserve context: %q", next)
 	}
+}
+
+func TestRadioLocalAnswerAndReserveFollowUp(t *testing.T) {
+	s, a, _ := squad(t)
+	v := move(t, s, a, Action{Kind: "join", On: true})
+	g := s.cat.guide("aquarius")
+	g.Stops = []QuestStop{{
+		Title:  "Найти воду в общежитии на локации Таможня",
+		Points: []questPoint{{Floor: "2 этаж"}},
+		Keys:   []string{"Ключ от комнаты 206"},
+	}}
+	s.ai.bridgeBusy.Store(true) // a previous request is still draining
+	if got := s.talk(t.Context(), v, "штаб кто жив"); !strings.Contains(got, "Ветер") {
+		t.Fatal(got)
+	}
+	for _, q := range []string{"где найти часы по заданию водолей", "где найти воду по заданию водолей и дефицит", "какой выход нужен для задания"} {
+		if got, _ := s.radioFact(v, q); got != "" {
+			t.Fatal(q, got)
+		}
+	}
+	q := "где найти воду по задание водолей"
+	line := s.talk(t.Context(), v, q)
+	if !strings.Contains(line, "Таможня") || !strings.Contains(line, "2 этаж") || !strings.Contains(line, "206") || s.ai.used != 0 || s.talk(t.Context(), v, "повтори") != line {
+		t.Fatal("local objective or repeat failed", line)
+	}
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Contains(body, []byte("Водолей")) || bytes.Contains(body, []byte(q)) || bytes.Contains(body, []byte("Ветер")) {
+			t.Error("reserve needs the public quest but no local utterances", err)
+		}
+		io.WriteString(w, testGeminiReply)
+	}))
+	defer h.Close()
+	s.ai.fallback.Store(&geminiGateway{h.URL, "test-token", "gemini-auto"})
+	if got := s.talk(t.Context(), v, "а если ключа нет"); !strings.Contains(got, "Проверь в клиенте") || s.ai.used != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestRadioModelStall(t *testing.T) {
+	s, a, _ := squad(t)
+	v := s.View(a)
+	synctest.Test(t, func(t *testing.T) {
+		s.ai.jobs = make(chan request, 1)
+		s.ai.online.Store(true)
+		start := time.Now()
+		got := s.talk(t.Context(), v, "как пройти таможню без брони")
+		if waited := time.Since(start); waited > 10*time.Second || !strings.Contains(got, "Нет связи") || s.ai.used != 1 {
+			t.Fatalf("stalled PC: %q after %s", got, waited)
+		}
+		if line := s.talk(t.Context(), v, "повтори"); !strings.Contains(line, "нечего") {
+			t.Fatal("remembered a timed out reply", line)
+		}
+	})
 }
 
 func TestRadioDialogSilenceAndLimits(t *testing.T) {

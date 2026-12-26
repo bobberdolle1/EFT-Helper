@@ -41,7 +41,7 @@ func (ch speechChannel) maxPCM() int {
 
 func (ch speechChannel) timeout() time.Duration {
 	if ch == chatVoice {
-		return 60 * time.Second
+		return 20 * time.Second
 	}
 	return 22 * time.Second
 }

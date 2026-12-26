@@ -228,7 +228,7 @@ func run(ctx context.Context) error {
 	return err
 }
 
-const appVersion = "2.8.0"
+const appVersion = "2.8.1"
 const userAgent = "Shtab/" + appVersion
 
 func main() {

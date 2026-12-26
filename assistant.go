@@ -219,7 +219,7 @@ func (a *assistant) primary(ctx context.Context, id string, payload []byte) (ans
 	return answer{}, false
 }
 
-func primaryPayload(v State, p *Player, query, mapName string, hits []Hit, dialog *radioDialog) []byte {
+func primaryPayload(v State, p *Player, query, mapName string, hits []Hit, dialog *radioDialog, budget time.Duration) []byte {
 	// Never send Telegram IDs, cookies, group chats or a complete database to the model.
 	var exits []string
 	for _, e := range v.Raid.Exits {
@@ -238,6 +238,7 @@ func primaryPayload(v State, p *Player, query, mapName string, hits []Hit, dialo
 	}
 	if dialog != nil {
 		fields["voice"] = true
+		fields["voiceBudgetMs"] = budget.Milliseconds()
 		fields["conversation"] = dialog.turns
 		fields["route"] = spokenRoute(v.Route)
 		fields["debrief"] = v.After
@@ -277,6 +278,12 @@ func (s *server) ask(ctx context.Context, v State, query string, exchange *radio
 	if p == nil {
 		return "", errAccess
 	}
+	if dialog != nil {
+		if text, quest := s.radioFact(v, query); text != "" {
+			exchange.quest = quest
+			return text, nil
+		}
+	}
 	if text := s.handInAnswer(query); text != "" {
 		return text, nil
 	}
@@ -304,35 +311,47 @@ func (s *server) ask(ctx context.Context, v State, query string, exchange *radio
 	if now.Sub(a.last[id]) < cooldown {
 		return "", fmt.Errorf("%w: между вопросами нужно %d секунд", errAskRateLimit, int(cooldown/time.Second))
 	}
-	if a.bridgeBusy.Load() {
+	gateway := a.fallback.Load()
+	// An older bridge can still be draining a timed-out job. Never enqueue
+	// behind it or attribute its late response to the next player.
+	busy := a.bridgeBusy.Load()
+	if busy && (dialog == nil || gateway == nil) {
 		return "", errAskBusy
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 65*time.Second)
+	timeout := 65 * time.Second
+	if dialog != nil {
+		timeout = voiceModelBudget
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	mapName := v.Raid.Map
-	if loc := s.Catalog().location(v.Raid.Map); loc != nil {
+	s.mu.RLock()
+	if loc := s.cat.location(v.Raid.Map); loc != nil {
 		mapName = loc.Name
 	}
-	gateway := a.fallback.Load()
+	s.mu.RUnlock()
 	var dispatched bool
-	if a.online.Load() {
+	if !busy && a.online.Load() {
 		hits := s.evidence(query)
 		if dialog != nil {
 			hits = dialog.guides(s, hits, false)
 		}
-		payload := primaryPayload(v, p, query, mapName, hits, dialog)
+		deadline, _ := ctx.Deadline()
+		budget := time.Until(deadline)
+		if gateway != nil {
+			if dialog != nil {
+				budget /= 2
+			} else {
+				budget = budget * 2 / 3
+			}
+		}
+		payload := primaryPayload(v, p, query, mapName, hits, dialog, budget)
 		if len(payload) > 24000 {
 			return "", fmt.Errorf("%w: слишком много данных для ответа. Сократи список целей отряда.", errAskInvalid)
 		}
-		primaryCtx := ctx
-		if gateway != nil {
-			// Leave time for one reserve attempt, even under a shorter caller deadline.
-			deadline, _ := ctx.Deadline()
-			var stop context.CancelFunc
-			primaryCtx, stop = context.WithTimeout(ctx, time.Until(deadline)*2/3)
-			defer stop()
-		}
+		primaryCtx, stop := context.WithTimeout(ctx, budget)
+		defer stop()
 		var ans answer
 		ans, dispatched = a.primary(primaryCtx, id, payload)
 		if ctx.Err() != nil {
@@ -619,15 +638,25 @@ func moderationError(detail string) bool {
 // This is the only program launched on behalf of a question. Neither its
 // arguments nor its working directory are supplied by the squad.
 func complete(ctx context.Context, omp, dir string, body []byte) answer {
-	ctx, cancel := context.WithTimeout(ctx, 57*time.Second)
-	defer cancel()
 	var params struct {
-		Voice bool `json:"voice"`
+		Voice    bool  `json:"voice"`
+		BudgetMS int64 `json:"voiceBudgetMs"`
 	}
 	if json.Unmarshal(body, &params) != nil {
 		return answer{Error: "invalid request"}
 	}
-	cmd := exec.CommandContext(ctx, omp, "-p", "--model", aiModelName(), "--thinking", "low", "--no-session", "--no-tools", "--no-context-files", "--no-rules", "--no-extensions", "--no-skills", "--offline", "--no-title", "--no-pty", "--no-lsp", "--hide-thinking", "--max-time", "50s", "--system-prompt", responseInstructions(params.Voice))
+	timeout, maxTime := 57*time.Second, "50s"
+	if params.Voice {
+		// Kill a stalled CLI here as well: the SSH bridge is single-flight.
+		timeout = voiceModelBudget
+		if params.BudgetMS > 0 && params.BudgetMS < timeout.Milliseconds() {
+			timeout = time.Duration(params.BudgetMS) * time.Millisecond
+		}
+		maxTime = max(time.Second, timeout.Round(time.Second)).String()
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, omp, "-p", "--model", aiModelName(), "--thinking", "low", "--no-session", "--no-tools", "--no-context-files", "--no-rules", "--no-extensions", "--no-skills", "--offline", "--no-title", "--no-pty", "--no-lsp", "--hide-thinking", "--max-time", maxTime, "--system-prompt", responseInstructions(params.Voice))
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(string(body))
 	cmd.WaitDelay = time.Second

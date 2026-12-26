@@ -11,24 +11,29 @@ import (
 	"unicode/utf8"
 )
 
-const dialogLifetime = 10 * time.Minute
+const (
+	dialogLifetime   = 10 * time.Minute
+	voiceModelBudget = 10 * time.Second // shared by OMP and any reserve attempt
+)
 
 func responseInstructions(voice bool) string {
 	if !voice {
 		return instructions
 	}
-	return instructions + ` Это разговор по рации. Говори на «ты», как спокойный напарник, без позывных и списков. Одна-две фразы, до 220 знаков. Сразу с ответа, без ссылок и названий полей. conversation — предыдущие реплики для уточнений, не источник текущей обстановки. Свежие данные важнее старых ответов. Текст распознан с голоса, игровые названия могут быть искажены. Если смысл неясен, задай один короткий уточняющий вопрос. Ты не меняешь игру, задания и отметки отряда.`
+	return instructions + ` Рация. На «ты», без вступлений, ссылок и списков. Сразу дай конкретный ответ в одной-двух фразах до 140 знаков. conversation — прошлые реплики, свежие данные важнее. При ошибке распознавания уточни вопрос. Ничего в игре и Штабе не меняешь.`
 }
 
 type radioTurn struct {
 	Question string `json:"question"`
 	Answer   string `json:"answer"`
 	reserve  bool
+	quest    string // public card id for follow-ups, never serialized as history
 }
 
 type radioExchange struct {
 	*radioDialog
 	reserve bool
+	quest   string
 }
 
 type radioDialog struct {
@@ -111,6 +116,20 @@ func (d *radioDialog) reserveTurns() []radioTurn {
 }
 
 func (d *radioDialog) guides(s *server, hits []Hit, reserve bool) []Hit {
+	// After a local answer the only context the reserve may see is the
+	// public card itself, not the original question or the spoken answer.
+	if n := len(d.turns); n > 0 && d.turns[n-1].quest != "" {
+		s.mu.RLock()
+		g := s.cat.guide(d.turns[n-1].quest)
+		s.mu.RUnlock()
+		if g != nil {
+			card := Hit{g.Title, g.Text, g.URL}
+			if !slices.Contains(hits, card) {
+				hits = append(hits[:min(len(hits), 2)], card)
+			}
+		}
+		return clipRadioGuides(hits)
+	}
 	turns := d.turns
 	if reserve {
 		turns = d.reserveTurns()
@@ -126,11 +145,81 @@ func (d *radioDialog) guides(s *server, hits []Hit, reserve bool) []Hit {
 			}
 		}
 	}
+	return clipRadioGuides(hits)
+}
+
+func clipRadioGuides(hits []Hit) []Hit {
 	for i := range hits {
 		hits[i].Text = tgClip(hits[i].Text, 900)
 	}
 	return hits
 }
+
+// Free speech never goes through the quick channel's substring matcher
+// unless the entire utterance is a squad command. "Где найти ключ" is not
+// a request to read out everyone else's keys.
+func (s *server) radioFact(v State, q string) (text, quest string) {
+	s.mu.RLock()
+	cat := s.cat
+	s.mu.RUnlock()
+	switch q {
+	case "куда идти", "куда идти дальше", "какой выход", "план б", "план бэ", "что собрать",
+		"кому что нужно", "что искать", "какие ключи", "у кого ключи", "кто жив", "кто в отряде",
+		"итоги рейда", "разбор рейда", "маршрут", "следующая точка", "какие задания", "план", "цели", "квесты", "лут":
+		return voiceBrief(v, q), ""
+	case "какая у нас карта", "какая карта", "какая сейчас карта", "какая у меня сейчас карта", "на какой мы карте", "на какой я карте":
+		if loc := cat.location(v.Raid.Map); loc != nil {
+			if v.Raid.Active {
+				return "В рейде. " + loc.Name + ".", ""
+			}
+			return "Выбрана карта: " + loc.Name + ". Рейд ещё не начался.", ""
+		}
+	}
+	parts := spokenQuest.FindStringSubmatch(q)
+	if parts == nil {
+		return "", ""
+	}
+	title := guidePhrase(guideWords(parts[3]))
+	var g *Guide
+	for i := range cat.Guides {
+		card := &cat.Guides[i]
+		if card.Kind != "quest" {
+			continue
+		}
+		words := guideWords(card.Title)
+		if guidePhrase(words) != title && !(len(words) > 1 && words[0] == "операция" && guidePhrase(words[1:]) == title) {
+			continue
+		}
+		if g != nil { // ambiguous title: let the assistant clarify
+			return "", ""
+		}
+		g = card
+	}
+	if g == nil {
+		return "", ""
+	}
+	if parts[1] == "какой ключ нужен" && len(g.Keys) > 0 {
+		return g.Title + ". " + strings.Join(g.Keys, ". "), g.ID
+	}
+	if parts[2] == "" || len(g.Stops) != 1 {
+		return "", ""
+	}
+	stop := g.Stops[0]
+	target := guidePhrase(guideWords("найти " + parts[2]))
+	if !strings.HasPrefix(guidePhrase(guideWords(stop.Title)), target) {
+		return "", ""
+	}
+	answer := stop.Title + "."
+	if len(stop.Points) == 1 && stop.Points[0].Floor != "" {
+		answer += " " + stop.Points[0].Floor + "."
+	}
+	if len(stop.Keys) > 0 {
+		answer += " " + strings.Join(stop.Keys, ". ") + "."
+	}
+	return answer, g.ID
+}
+
+var spokenQuest = regexp.MustCompile(`^((?:где найти|где искать|как найти) (.+)|какой ключ нужен) (?:по|для|в) (?:задани[юеяи]|квест[уае]) (.+)$`)
 
 func spokenRoute(stops []RouteStop) []string {
 	var route []string
@@ -192,7 +281,7 @@ func (s *server) talk(ctx context.Context, v State, transcript string) string {
 	deadline, ok := ctx.Deadline()
 	if ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-5*time.Second))
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-3*time.Second))
 		defer cancel()
 	}
 	exchange := &radioExchange{radioDialog: d}
@@ -213,7 +302,7 @@ func (s *server) talk(ctx context.Context, v State, transcript string) string {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if !d.current(s.state) || !m.remember(v.Me, d, radioTurn{q, line, exchange.reserve}) {
+	if !d.current(s.state) || !m.remember(v.Me, d, radioTurn{Question: q, Answer: line, reserve: exchange.reserve, quest: exchange.quest}) {
 		return "Обстановка изменилась. Спроси ещё раз."
 	}
 	return line
