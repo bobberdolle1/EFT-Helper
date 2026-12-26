@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#101619">
-  <title>План Б · EFT Helper</title>
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0a0b0a">
+  <title>ШТАБ // ПЛАН Б · EFT HELPER</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
@@ -32,113 +33,222 @@
     <symbol id="edit" viewBox="0 0 24 24"><path d="M4 15 16 3l5 5L9 20l-6 1zm9-9 5 5"/></symbol>
     <symbol id="key" viewBox="0 0 24 24"><circle cx="8" cy="9" r="5"/><path d="M12 13l9 9m-3-3 3-3m-6 0 2-2"/></symbol>
     <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></symbol>
-    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M5 16H3V3h13v2"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="1"/><path d="M5 16H3V3h13v2"/></symbol>
     <symbol id="down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
     <symbol id="warn" viewBox="0 0 24 24"><path d="M12 3 2 21h20zM12 10v4m0 3v.1"/></symbol>
     <symbol id="list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.4 8.2-8 9-4.6-.8-8-4-8-9V6z"/></symbol>
+    <symbol id="gps" viewBox="0 0 24 24"><path d="M12 3l7 17-7-4-7 4z"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6L20 9m0-5v5h-5"/></symbol>
+    <symbol id="sliders" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16M9 5v4M15 10v4M11 15v4"/></symbol>
+    <symbol id="skull" viewBox="0 0 24 24"><path d="M12 3a7 7 0 0 0-7 7c0 2.5 1.3 4.3 2.5 5.2V19h9v-3.8C17.7 14.3 19 12.5 19 10a7 7 0 0 0-7-7zM9 11h.1M15 11h.1M10 19v-2m4 2v-2"/></symbol>
+    <symbol id="circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3l5.5 15.5L4.5 9h15L6.5 18.5z"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5zm-9 9l9 5 9-5m-18 4l9 5 9-5"/></symbol>
   </svg>
-  <div id="boot" role="status">Подключаемся к штабу…</div>
-  <noscript>Включите JavaScript для работы с картой и отрядом.</noscript>
+
+  <div id="boot" role="status">
+    <span class="boot-mark"></span>
+    <span>ИНИЦИАЛИЗАЦИЯ КАНАЛА ШТАБА…</span>
+  </div>
+  <noscript>Включите JavaScript для работы с тактической картой и отрядом.</noscript>
+
   <main id="login" hidden>
-    <div class="splash">
-      <div class="brand"><img src="/mark.svg" alt="" width="42" height="42">EFT HELPER</div>
-      <h1>ПЛАН Б</h1>
-      <p>Отряд, цели и выходы на одной карте.</p>
-      <div class="serial">UNTAR CONTROL</div>
+    <div class="dossier-bg">
+      <div class="splash">
+        <div class="serial">NORVINSK REGION // SEC.02 // UNTAR CONTROL</div>
+        <div class="brand"><img src="/mark.svg" alt="" width="40" height="40"><span>ШТАБ // ПЛАН Б</span></div>
+        <h1>ПЛАН Б</h1>
+        <p class="splash-lead">Тактический терминал отряда Escape from Tarkov. Цели, выходы, живая карта и разбор лута без лишней возни.</p>
+        <div class="spec-grid">
+          <div><span class="spec-k">РЕЖИМ</span><span class="spec-v">SEASON 2 · UNTAR</span></div>
+          <div><span class="spec-k">КАРТЫ</span><span class="spec-v">12 ЛОКАЦИЙ + GPS</span></div>
+          <div><span class="spec-k">ПРОТОКОЛ</span><span class="spec-v">ZERO-CHEAT / READ-ONLY</span></div>
+        </div>
+      </div>
+      <form id="auth" class="panel terminal-frame stack">
+        <div class="term-head">
+          <span class="term-code">AUTH // ДОПУСК В ШТАБ</span>
+          <span class="badge untar">UNTAR S2</span>
+        </div>
+        <h2>ВХОД БОЙЦА</h2>
+        <p class="muted">Отправьте <strong class="mono">/web</strong> в личку <a id="bot-link" href="https://t.me/efthelper_bot" target="_blank" rel="noreferrer">@efthelper_bot</a> или введите код приглашения отряда.</p>
+        <div id="tg-auto-note" class="callout untar" hidden>Подключаем через Telegram Mini App…</div>
+        <label>
+          <span>ОДНОРАЗОВЫЙ КОД ИЛИ ИНВАЙТ</span>
+          <input name="code" type="text" autocomplete="one-time-code" maxlength="48" autocapitalize="characters" spellcheck="false" placeholder="Например: A7X9K2..." required>
+        </label>
+        <div id="new-player-wrap" hidden>
+          <label>
+            <span>ПОЗЫВНОЙ <small>только для нового бойца</small></span>
+            <input name="name" type="text" autocomplete="nickname" maxlength="32" placeholder="Позывной в отряде">
+          </label>
+        </div>
+        <button type="button" id="toggle-callsign" class="link">+ Новый боец без Telegram (указать позывной)</button>
+        <p class="error" role="alert" id="login-error" hidden></p>
+        <button class="primary" type="submit">ПОДКЛЮЧИТЬСЯ К ШТАБУ <svg class="icon"><use href="#arrow"/></svg></button>
+        <small>Сессия хранится 30 дней. Если открываете штаб из Telegram Mini App или по ссылке с кодом — вход автоматический.</small>
+      </form>
     </div>
-    <form id="auth" class="panel stack">
-      <h2>Вход в штаб</h2>
-      <p>Отправьте <strong>/web</strong> в личку <a href="https://t.me/efthelper_bot" target="_blank" rel="noreferrer">@efthelper_bot</a> или введите приглашение отряда.</p>
-      <label>Одноразовый код<input name="code" type="password" autocomplete="one-time-code" maxlength="48" autocapitalize="none" spellcheck="false" required></label>
-      <label>Позывной <small>для нового игрока</small><input name="name" autocomplete="nickname" maxlength="32" placeholder="Не нужен с кодом /web"></label>
-      <p class="error" role="alert" id="login-error" hidden></p>
-      <button class="primary" type="submit">Войти в штаб <svg class="icon"><use href="#arrow"/></svg></button>
-      <small>Код действует 10 минут. Для входа с двух устройств получите отдельный код на каждом.</small>
-    </form>
   </main>
+
   <div id="app" hidden>
     <header class="top">
-      <div class="brand"><img src="/mark.svg" alt="" width="38" height="38">ПЛАН Б</div>
-      <nav aria-label="Разделы">
-        <button data-page="raid"><svg class="icon"><use href="#map"/></svg>Рейд</button>
-        <button data-page="personal"><svg class="icon"><use href="#quest"/></svg>Мои задачи</button>
-        <button data-page="reference"><svg class="icon"><use href="#book"/></svg>Справочник</button>
-        <button data-page="assistant"><svg class="icon"><use href="#radio"/></svg>Помощник</button>
-      </nav>
+      <div class="top-left">
+        <div class="brand"><img src="/mark.svg" alt="" width="28" height="28"><span>ПЛАН Б</span></div>
+        <nav aria-label="Разделы">
+          <button type="button" data-page="raid"><svg class="icon"><use href="#map"/></svg><span>Рейд</span></button>
+          <button type="button" data-page="personal"><svg class="icon"><use href="#quest"/></svg><span>Задачи</span></button>
+          <button type="button" data-page="reference"><svg class="icon"><use href="#book"/></svg><span>Справочник</span></button>
+          <button type="button" data-page="assistant" id="nav-ai" hidden><svg class="icon"><use href="#radio"/></svg><span>Радио-ИИ</span></button>
+        </nav>
+      </div>
       <div class="account">
-        <button id="sync" aria-live="polite"></button>
-        <button id="profile" title="Профиль и доступ"><span id="avatar" class="avatar"></span><span id="nickname"></span><svg class="icon"><use href="#down"/></svg></button>
+        <button type="button" id="open-quick-search" class="hud-btn" title="Быстрый поиск «Брать?» (Ctrl+K)"><svg class="icon"><use href="#search"/></svg><span class="hide-sm">Брать?</span><kbd class="hide-md">Ctrl+K</kbd></button>
+        <button type="button" id="ai-pill" class="hud-btn" title="Радиопомощник ИИ"><svg class="icon"><use href="#radio"/></svg><span id="ai-pill-text">ИИ</span></button>
+        <button type="button" id="bsg-status" class="hud-btn" title="Статус серверов BSG и каталога"><span class="dot" id="bsg-dot"></span><span id="bsg-label">EFT</span></button>
+        <button type="button" id="sync" class="hud-btn" aria-live="polite" title="Статус синхронизации"><span class="dot"></span><span id="sync-text">СВЯЗЬ</span></button>
+        <button type="button" id="profile" class="hud-btn profile-btn" title="Профиль, радио-токен и управление"><span id="avatar" class="avatar"></span><span id="nickname"></span><svg class="icon"><use href="#down"/></svg></button>
       </div>
     </header>
+
     <main id="raid" hidden>
       <section class="raid-bar">
-        <div>
-          <div class="kicker" id="phase"></div>
-          <h1 id="location"></h1>
+        <div class="raid-id">
+          <span class="kicker" id="phase"></span>
+          <div id="location" class="location-wrap"></div>
+          <div id="map-recommend"></div>
         </div>
         <div id="controls" class="row"></div>
       </section>
+
       <div class="board">
-        <div class="rail left-rail"><section class="panel" id="roster"></section><section class="panel" id="supply"></section></div>
-        <section class="panel atlas" id="atlas" aria-label="Общая карта">
-          <div id="viewport" tabindex="0" aria-label="Для перемещения используйте стрелки, для масштаба плюс и минус">
+        <div class="rail left-rail">
+          <section class="panel" id="roster"></section>
+          <section class="panel" id="supply"></section>
+        </div>
+
+        <section class="panel atlas" id="atlas" aria-label="Тактическая карта">
+          <div id="viewport" tabindex="0" aria-label="Перемещение стрелками, масштаб плюс и минус">
             <img id="terrain" alt="" draggable="false">
+            <div id="extract-layer"></div>
+            <div id="gps-layer"></div>
             <div id="markers"></div>
           </div>
           <div id="map-message" class="stack"></div>
           <div id="tools" hidden>
             <div class="toolbar">
-              <button id="placing"><svg class="icon"><use href="#pin"/></svg>Метка</button>
-              <button id="pins-open" title="Список меток" aria-label="Список меток" disabled><svg class="icon"><use href="#list"/></svg><span id="pins-count">0</span></button>
-              <button id="expand-map" title="Развернуть карту"><svg class="icon"><use id="expand-icon" href="#expand"/></svg></button>
+              <button type="button" id="placing" title="Поставить метку отряда на карте"><svg class="icon"><use href="#pin"/></svg><span>Метка</span></button>
+              <button type="button" id="pins-open" title="Список меток" aria-label="Список меток" disabled><svg class="icon"><use href="#list"/></svg><span id="pins-count">0</span></button>
+              <button type="button" id="toggle-extracts" title="Показать/скрыть выходы на карте" aria-pressed="true"><svg class="icon"><use href="#exit"/></svg><span class="hide-sm">Выходы</span></button>
+              <button type="button" id="toggle-gps" title="Показать/скрыть живые GPS-метки отряда" aria-pressed="true"><svg class="icon"><use href="#gps"/></svg><span id="gps-count">0</span></button>
+              <div id="floor-bar" class="floor-bar" hidden></div>
+              <button type="button" id="expand-map" title="Развернуть карту"><svg class="icon"><use id="expand-icon" href="#expand"/></svg></button>
             </div>
             <div class="zoom">
-              <button id="zoom-in" title="Приблизить"><svg class="icon"><use href="#plus"/></svg></button>
-              <button id="zoom-out" title="Отдалить"><svg class="icon"><use href="#minus"/></svg></button>
-              <button id="reset-map" title="Показать всю карту"><svg class="icon"><use href="#target"/></svg></button>
+              <button type="button" id="zoom-in" title="Приблизить"><svg class="icon"><use href="#plus"/></svg></button>
+              <button type="button" id="zoom-out" title="Отдалить"><svg class="icon"><use href="#minus"/></svg></button>
+              <button type="button" id="reset-map" title="Показать всю карту"><svg class="icon"><use href="#target"/></svg></button>
             </div>
-            <p id="pin-help" role="status" hidden>Укажите точку на карте</p>
+            <p id="pin-help" role="status" hidden>Кликните на точку карты · Esc для отмены</p>
           </div>
-          <div class="map-links"><a id="map-link" target="_blank" rel="noreferrer">Открыть карту <svg class="icon"><use href="#external"/></svg></a><span id="map-key">Возможные выходы</span><a href="/maps/credits.html" target="_blank" rel="noreferrer">Авторы карт</a></div>
+          <div class="map-links">
+            <a id="map-link" target="_blank" rel="noreferrer">Внешняя карта <svg class="icon"><use href="#external"/></svg></a>
+            <span id="map-telemetry" class="mono">X:-- Y:--</span>
+            <span id="map-key" class="legend">
+              <i class="lg olive"></i>Сверен
+              <i class="lg ochre"></i>Проверить
+              <i class="lg untar"></i>ООН
+              <i class="lg rust"></i>Закрыт
+            </span>
+            <a href="/maps/credits.html" target="_blank" rel="noreferrer">Лицензии</a>
+          </div>
         </section>
+
         <div class="switcher" aria-label="Панели рейда">
-          <button data-panel="roster">Отряд</button><button data-panel="plan">План Б</button><button data-panel="exits">Выходы</button><button data-panel="supply">Лут</button>
+          <button type="button" data-panel="roster">Отряд</button>
+          <button type="button" data-panel="plan">План Б</button>
+          <button type="button" data-panel="exits">Выходы</button>
+          <button type="button" data-panel="supply">Лут</button>
         </div>
-        <div class="rail right-rail"><section class="panel" id="plan"></section><section class="panel" id="exits"></section></div>
+
+        <div class="rail right-rail">
+          <section class="panel" id="plan"></section>
+          <section class="panel" id="exits"></section>
+        </div>
       </div>
     </main>
+
     <main id="personal" class="page" hidden></main>
+
     <main id="reference" class="page" hidden>
-      <div class="kicker">EFT HELPER</div><h1>Справочник</h1>
-      <form class="row" id="lookup" role="search">
-        <input type="search" aria-label="Поиск по отряду и справочнику" placeholder="Предмет, квест, оружие…" maxlength="120" required>
-        <button class="primary"><svg class="icon"><use href="#search"/></svg>Найти</button>
+      <div class="page-head">
+        <div>
+          <div class="kicker">КАТАЛОГ // TARKOV.DEV + ШТАБ</div>
+          <h1>СПРАВОЧНИК</h1>
+        </div>
+        <button type="button" id="toggle-cultist"><svg class="icon"><use href="#circle"/></svg>Круг культистов 350k / 400k</button>
+      </div>
+      <section id="cultist-box" class="panel" hidden></section>
+      <form class="row search-bar" id="lookup" role="search">
+        <input type="search" aria-label="Поиск по отряду и справочнику" placeholder="Предмет, квест, ключ, патрон, крафт, бартер…" maxlength="120" required>
+        <button class="primary" type="submit"><svg class="icon"><use href="#search"/></svg>Найти</button>
       </form>
-      <p class="muted" id="catalog-season"></p>
+      <p class="muted mono" id="catalog-season"></p>
       <div id="matches" class="stack" aria-live="polite"></div>
-      <div class="row" id="filters">
-        <select id="kind-filter" aria-label="Тип гайда"></select>
-        <select id="where-filter" aria-label="Карта гайда"></select>
+      <div class="row filters" id="filters">
+        <select id="kind-filter" aria-label="Раздел справочника"></select>
+        <select id="where-filter" aria-label="Локация"></select>
+        <select id="trader-filter" aria-label="Торговец" hidden></select>
       </div>
       <section id="guides" class="panel"></section>
     </main>
+
     <main id="assistant" class="page" hidden>
-      <div class="kicker">РАДИОКАНАЛ</div><h1>Помощник</h1>
+      <div class="kicker">РАДИОКАНАЛ // OMP BRIDGE</div>
+      <h1>РАДИОПОМОЩНИК ИИ</h1>
       <section class="panel stack">
-        <p id="ai-status"></p>
-        <form id="ask" class="stack"><label>Ваш вопрос<textarea rows="4" required placeholder="Что взять на наши задания?"></textarea></label>
-          <button class="primary">Спросить <svg class="icon"><use href="#arrow"/></svg></button>
+        <p id="ai-status" class="muted"></p>
+        <form id="ask" class="stack">
+          <label><span>ЗАПРОС ПО РЕЙДУ ИЛИ ТАРКОВУ</span><textarea rows="4" required placeholder="Что взять на текущие задания? Какие ключи нужны на Эпицентр?"></textarea></label>
+          <div class="row">
+            <button class="primary" type="submit">ОТПРАВИТЬ В ЭФИР <svg class="icon"><use href="#arrow"/></svg></button>
+            <button type="button" id="local-search"><svg class="icon"><use href="#book"/></svg>Справочник без ИИ</button>
+          </div>
         </form>
         <div id="answer" aria-live="polite"></div>
-        <button id="local-search"><svg class="icon"><use href="#book"/></svg>Открыть справочник</button>
       </section>
     </main>
   </div>
-  <dialog id="modal" aria-labelledby="modal-title"><div class="stack">
-    <div class="heading"><h2 id="modal-title"></h2><button id="close" aria-label="Закрыть"><svg class="icon"><use href="#cross"/></svg></button></div>
-    <div class="stack" id="contents"></div>
-    <p class="error" id="modal-error" role="alert" hidden></p>
-  </div></dialog>
+
+  <!-- Ctrl+K Quick-Search Drawer ("Брать?") over the live map -->
+  <dialog id="quick-search" class="drawer" aria-labelledby="qs-title">
+    <div class="stack drawer-inner">
+      <div class="term-head">
+        <span id="qs-title" class="term-code">БРАТЬ? // БЫСТРАЯ ПРОВЕРКА ЛУТА</span>
+        <button type="button" id="qs-close" class="tool" aria-label="Закрыть"><svg class="icon"><use href="#cross"/></svg></button>
+      </div>
+      <form id="qs-form" class="row search-bar">
+        <input id="qs-input" type="search" placeholder="Салева, газан, флешка, болты, 5.45 БП…" maxlength="120" autocomplete="off">
+        <button type="submit" class="primary"><svg class="icon"><use href="#search"/></svg>Проверить</button>
+      </form>
+      <div id="qs-squad-hint" class="muted"></div>
+      <div id="qs-results" class="stack qs-results" aria-live="polite"></div>
+    </div>
+  </dialog>
+
+  <!-- Main Tactical Modal (preserved across background long-poll updates!) -->
+  <dialog id="modal" aria-labelledby="modal-title">
+    <div class="stack">
+      <div class="term-head">
+        <h2 id="modal-title"></h2>
+        <button type="button" id="close" class="tool" aria-label="Закрыть"><svg class="icon"><use href="#cross"/></svg></button>
+      </div>
+      <p id="modal-drift" class="callout ochre" hidden>Данные отряда обновились в фоне — ваш ввод сохранён.</p>
+      <div class="stack" id="contents"></div>
+      <p class="error" id="modal-error" role="alert" hidden></p>
+    </div>
+  </dialog>
+
   <div role="status" id="notice" hidden></div>
 </body>
 </html>
