@@ -77,6 +77,7 @@ $ErrorActionPreference = 'Stop'
 $folder       = Join-Path $env:LOCALAPPDATA 'EftShtab'
 $exe          = Join-Path $folder 'eft-radio.exe'
 $logFile      = Join-Path $folder 'radio.log'
+$stderrLog    = Join-Path $folder 'radio-stderr.log'
 $launcherBat  = Join-Path $folder 'run-radio.cmd'
 $metaFile     = Join-Path $folder 'radio-config.json'
 $startupVbs   = Join-Path ([Environment]::GetFolderPath('Startup')) 'EFT Radio.vbs'
@@ -144,7 +145,7 @@ function Show-EftRadioStatus {
         $kb = [math]::Round($info.Length / 1KB, 1)
         Write-Host "  Log     : $logFile (${kb} KB, last write $($info.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))"
         Write-Host '--- Recent log lines ---' -ForegroundColor DarkGray
-        Get-Content -LiteralPath $logFile -Tail 8 -ErrorAction SilentlyContinue
+        Get-Content -LiteralPath $logFile -Tail 8 -Encoding UTF8 -ErrorAction SilentlyContinue
     } else {
         Write-Host "  Log     : $logFile (not created yet)" -ForegroundColor Yellow
     }
@@ -159,9 +160,9 @@ function Show-EftRadioLogs {
     }
     if ($Wait) {
         Write-Host "[eft-radio] Tailing $logFile (Ctrl+C to stop)..." -ForegroundColor Cyan
-        Get-Content -LiteralPath $logFile -Tail $Lines -Wait
+        Get-Content -LiteralPath $logFile -Tail $Lines -Encoding UTF8 -Wait
     } else {
-        Get-Content -LiteralPath $logFile -Tail $Lines
+        Get-Content -LiteralPath $logFile -Tail $Lines -Encoding UTF8
     }
 }
 
@@ -327,7 +328,8 @@ foreach ($k in $envPairs.Keys) {
     }
 }
 $formattedArgs = ($argList | ForEach-Object { Format-CmdArg $_ }) -join ' '
-$cmdLines.Add("`"$exe`" $formattedArgs >> `"$logFile`" 2>&1")
+# Redirect stdout/stderr to a separate file so cmd.exe never locks radio.log while eft-radio.exe writes/rotates it.
+$cmdLines.Add("`"$exe`" $formattedArgs >> `"$stderrLog`" 2>&1")
 Set-Content -LiteralPath $launcherBat -Value ($cmdLines -join "`r`n") -Encoding ASCII
 
 # Restrict permissions on run-radio.cmd (holds bearer token) to current user only
@@ -364,9 +366,13 @@ Start-Sleep -Milliseconds 1200
 $running = @(Get-EftRadioProcesses)
 if ($running.Count -eq 0) {
     Write-Host '[eft-radio] ERROR: eft-radio.exe exited immediately after launch!' -ForegroundColor Red
+    if (Test-Path -LiteralPath $stderrLog) {
+        Write-Host '--- Tail of radio-stderr.log ---' -ForegroundColor Yellow
+        Get-Content -LiteralPath $stderrLog -Tail 25 -Encoding UTF8
+    }
     if (Test-Path -LiteralPath $logFile) {
         Write-Host '--- Tail of radio.log ---' -ForegroundColor Yellow
-        Get-Content -LiteralPath $logFile -Tail 25
+        Get-Content -LiteralPath $logFile -Tail 25 -Encoding UTF8
     }
     exit 1
 }
