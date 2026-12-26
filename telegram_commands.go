@@ -3,35 +3,38 @@ package main
 import (
 	"context"
 	"fmt"
+	"html"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const tgHelp = `Штаб UNTAR · /raid — карточка и кнопки
+const tgHelp = `Штаб UNTAR v2.1 · /raid — карточка и кнопки
 
 Сбор: /join иду, /skip пропускаю, /ready готов, /wait не готов. /map Таможня, /launch старт. /plan — общий план. /pin 25 50 Сбор — точка в процентах карты, /unpin код — убрать.
 
-В личке: /me профиль, /name ник, /goal текст, /keys текст. «-» вместо текста очищает цель или ключи. /quest название — выбрать и сдать задание. /search запрос — поиск по справочнику. /ask вопрос — помощник. /web — код для браузера.
+В личке: /web — вход в Штаб (Mini App / 1-клик ссылка). /radio — токен для eft-radio.exe. /me профиль, /name ник, /goal текст. /keys — ключница (+ключ, -ключ, «-» очистить). /quest название — задания и 1-клик лут/ключи. /mods — перки UNTAR (Сезон 2). /ask вопрос — помощник.
 
-Лут: /loot — кому что нужно. /need 2 fir Салева или /need 2 Салева. 0 — убрать. /found 1 Салева — сейчас в руках. /after — итоги. /settle 1 Салева — сколько зачесть из найденного. Проверь FIR в игре.
+Справочник (работает и в группе): /search предмет — «Брать ли?», /status — серверы BSG и база, /cultist — Круг культистов (350k / 400k).
 
-В рейде: /alive жив, /dead погиб, /out вышел, /run пробежка. /hostile ООН враждебна мне, /peace нейтральна.
-/exit — варианты. После команды укажи действие и точное имя: yes есть у меня, no снять, close закрыть, open открыть. Новый: /exit add car Машина. Типы: normal, car, un, solo.
+Лут: /loot — кому что нужно. /need 2 fir Салева (0 убрать). /found 1 Салева — в руках. /after — итоги и 1-клик разбор. /settle 1 Салева — зачесть частично.
 
-/undo — отменить последнее своё изменение. /next — новый сбор после сверки итогов.`
+В рейде: /alive жив, /dead погиб, /out вышел, /run пробежка. /hostile ООН враждебна, /peace нейтральна.
+/exit — варианты (yes, no, close, open, add <normal|car|un|solo> Имя).
+
+/undo — отменить последнее своё действие. /next — новый сбор после сверки итогов.`
 
 func tgHelpPanel(s State) tgPanel {
 	p := tgText(tgHelp)
 	if s.Admin {
-		p.text += "\n\nАдмин: /invite в личке — приглашение. /bind в закрытой группе, где ты администратор. /unbind в личке — отключить группу."
+		p.text += "\n\nКомандир: /invite [multi|revoke] в личке — приглашения. /squad и /afk <имя> [dead|out|join] — AFK-контроль. /refresh — обновить базу tarkov.dev. /wipe — сброс сезона (с сохранением отряда). /bind в закрытой группе, /unbind в личке."
 	}
 	p.home(s)
 	return p
 }
 
 func tgNextPanel(s State) tgPanel {
-	p := tgText("Все проверили вынос и задания? Новый сбор сбросит статусы, отметки выходов, временные находки и метки карты. Для подтверждения: /next yes")
+	p := tgText("Все проверили вынос и задания? Новый сбор сбросит статусы, отметки выходов и метки карты (правки выходов и незачтённые находки сохранятся). Для подтверждения: /next yes")
 	p.row(s, "Начать новый сбор", "reset", "Назад", "raid")
 	return p
 }
@@ -54,7 +57,7 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		cmd, arg = tgSplit(clean(msg.Text))
 		var target string
 		cmd, target, _ = strings.Cut(strings.ToLower(cmd[1:]), "@")
-		if target != "" && target != "efthelper_bot" {
+		if target != "" && !strings.EqualFold(target, b.botUsername()) {
 			return
 		}
 	}
@@ -108,11 +111,11 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 	}
 	if !private {
 		switch cmd {
-		case "start", "web", "invite", "unbind", "ask", "me", "name", "quest", "search", "need", "found", "settle", "after", "keys", "goal":
+		case "start", "web", "invite", "radio", "unbind", "wipe", "ask", "me", "name", "quest", "need", "found", "settle", "after", "keys", "goal", "mods", "squad":
 			b.send(ctx, chat, tgText("Эта команда доступна только в личке с ботом. Не публикуй коды в группе."))
 			return
-		case "raid", "status":
-			b.schedule(0)
+		case "raid":
+			b.updateCard(ctx)
 			return
 		case "help":
 			s.Admin = false
@@ -126,14 +129,68 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		}
 		b.unbind(ctx)
 		p = tgText("Группа отключена.")
-	case "web", "invite":
-		p = b.code(id, cmd, s.Admin)
+	case "web":
+		p = b.webPanel(id)
+	case "invite":
+		p = b.invitePanel(id, arg, s.Admin)
+	case "radio":
+		p = b.radioPanel(id, arg)
+	case "status":
+		p = b.statusPanel(ctx, s, !private)
+	case "cultist":
+		p = b.cultistPanel(s, !private)
+	case "refresh":
+		if !s.Admin {
+			p = tgText("Обновлять справочник может только командир отряда.")
+			break
+		}
+		b.refreshCatalog(ctx, chat)
+		return
+	case "wipe":
+		if !s.Admin {
+			p = tgText("Сброс сезона доступен только командиру отряда.")
+			break
+		}
+		p = tgWipePanel(s)
+	case "mods":
+		p = tgModsPanel(s, b.modifiers(), b.portalURL())
+	case "squad":
+		p = tgSquadPanel(s, 0)
+	case "afk":
+		if !s.Admin {
+			p = tgText("Команда /afk доступна только командиру отряда.")
+			break
+		}
+		if arg == "" {
+			if private {
+				p = tgSquadPanel(s, 0)
+			} else {
+				p = tgText("Укажи игрока: /afk <имя> [dead|out|alive|join|skip]")
+			}
+			break
+		}
+		a, usage := tgParseAFK(s, arg)
+		if usage != "" {
+			p = tgText(usage)
+			break
+		}
+		a.Raid = s.Raid.Number
+		updated, err := b.h.Do(id, a)
+		if err != nil {
+			p = tgText(err.Error())
+			break
+		}
+		if !private {
+			b.updateCard(ctx)
+			return
+		}
+		p = tgSquadPanel(updated, 0)
 	case "ask":
 		b.ask(ctx, chat, id, arg)
 		return
 	case "search":
-		p = b.search(arg)
-	case "start", "raid", "status":
+		p = b.search(arg, !private)
+	case "start", "raid":
 		p = b.raidPanel(s, false)
 	case "help":
 		p = tgHelpPanel(s)
@@ -145,7 +202,7 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		p = tgQuests(s, b.h.Catalog(), 0, arg)
 	case "loot", "exit", "map", "need", "after", "next", "goal", "keys", "name":
 		if arg == "" || cmd == "loot" || cmd == "after" || (cmd == "next" && arg != "yes") {
-			if cmd == "goal" || cmd == "keys" || cmd == "name" {
+			if cmd == "goal" || cmd == "name" {
 				cmd = "me"
 			}
 			p = b.page(s, cmd, 0)
@@ -166,19 +223,24 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 			break
 		}
 		a.Raid = s.Raid.Number
-		a.Revision = &s.Revision
+		if a.Kind == "next" || a.Kind == "map" {
+			rev := s.Revision
+			a.Revision = &rev
+		}
 		updated, err := b.h.Do(id, a)
 		if err != nil {
 			p = tgText(err.Error())
 			break
 		}
 		if !private {
-			b.schedule(1500 * time.Millisecond)
+			b.schedule(tgGroupDebounce)
 			return
 		}
 		switch a.Kind {
-		case "goal", "keys", "name":
+		case "goal", "name":
 			p = tgPersonal(updated, b.h.Catalog())
+		case "keys", "add_key", "remove_key", "toggle_key":
+			p = tgKeys(updated, b.h.Catalog(), 0)
 		case "need", "found", "settle":
 			p = tgNeeds(updated, a.Kind == "settle", 0)
 		case "addExit", "closeExit", "confirm":
@@ -198,27 +260,255 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 	b.send(ctx, chat, p)
 }
 
-func tgCodePanel(text, code string) tgPanel {
-	p := tgText(text + code)
-	p.rows = [][]tgButton{{{Text: "Скопировать код", Copy: &tgCopy{Text: code}}}}
+func (b *tgBot) webPanel(id string) tgPanel {
+	code, err := b.h.Pair(id)
+	if err != nil {
+		return tgText("Не удалось выдать код. Попробуй позже.")
+	}
+	portal := strings.TrimRight(b.portalURL(), "/")
+	magic := portal + "/?code=" + code
+	isHTTPS := strings.HasPrefix(portal, "https://")
+
+	var text strings.Builder
+	text.WriteString("🔐 Вход в Штаб (действует 10 минут, никому не пересылай)\n\n")
+	if isHTTPS {
+		text.WriteString("• С телефона: нажми «📱 Открыть Штаб (автологин)» — вход без кода.\n")
+	}
+	fmt.Fprintf(&text, "• С ПК в 1 клик:\n%s\n\n", html.EscapeString(magic))
+	fmt.Fprintf(&text, "• Код вручную: <code>%s</code>", html.EscapeString(code))
+
+	p := tgPanel{text: text.String(), parseMode: "HTML", protect: true}
+	if isHTTPS {
+		p.rows = append(p.rows, []tgButton{{Text: "📱 Открыть Штаб (автологин)", WebApp: &tgWebApp{URL: portal}}})
+		p.rows = append(p.rows, []tgButton{
+			{Text: "🌐 Войти в браузере", URL: magic},
+			{Text: "📋 Код", Copy: &tgCopy{Text: code}},
+		})
+	} else {
+		p.rows = append(p.rows, []tgButton{
+			{Text: "📋 Скопировать код", Copy: &tgCopy{Text: code}},
+			{Text: "🔗 Скопировать ссылку", Copy: &tgCopy{Text: magic}},
+		})
+	}
 	return p
 }
 
-func (b *tgBot) code(id, cmd string, admin bool) tgPanel {
-	if cmd == "invite" {
-		if !admin {
-			return tgText("Приглашения выдаёт администратор отряда.")
-		}
-		if code, err := b.h.Invite(id); err == nil {
-			link := "https://t.me/efthelper_bot?start=" + code
-			p := tgText("Вход для одного друга на 10 минут. Скопируй ссылку и отправь ему в личку. После входа — /web для портала.\n" + link)
-			p.rows = [][]tgButton{{{Text: "Скопировать приглашение", Copy: &tgCopy{Text: link}}}}
-			return p
-		}
-	} else if code, err := b.h.Pair(id); err == nil {
-		return tgCodePanel("Твой одноразовый код входа. Никому его не передавай. Открой портал и введи код вручную.\n"+b.portalURL()+"\n\n", code)
+func (b *tgBot) invitePanel(id, arg string, admin bool) tgPanel {
+	if !admin {
+		return tgText("Приглашения выдаёт администратор отряда.")
 	}
-	return tgText("Не удалось выдать код. Попробуй позже.")
+	mode := strings.ToLower(strings.TrimSpace(arg))
+	switch mode {
+	case "":
+		code, err := b.h.Invite(id)
+		if err != nil {
+			return tgText("Не удалось выдать приглашение. Попробуй позже.")
+		}
+		link := "https://t.me/" + b.botUsername() + "?start=" + code
+		text := fmt.Sprintf(
+			"Одноразовое приглашение на 10 минут. Отправь другу в личку:\n%s\nКод: <code>%s</code>\n\nДля всего отряда сразу: /invite multi · Отозвать: /invite revoke",
+			html.EscapeString(link), html.EscapeString(code),
+		)
+		return tgPanel{
+			text:      text,
+			parseMode: "HTML",
+			protect:   true,
+			rows:      [][]tgButton{{{Text: "📋 Скопировать приглашение", Copy: &tgCopy{Text: link}}}},
+		}
+	case "multi":
+		ih, ok := b.h.(tgInviteHub)
+		if !ok {
+			return tgText("Общие приглашения не поддерживаются.")
+		}
+		code, exp, err := ih.InviteMulti(id)
+		if err != nil {
+			return tgText(err.Error())
+		}
+		link := "https://t.me/" + b.botUsername() + "?start=" + code
+		text := fmt.Sprintf(
+			"Общая ссылка для всего отряда (действует до %s, можно отозвать через /invite revoke):\n%s\nКод: <code>%s</code>",
+			exp.UTC().Format("02.01 15:04 UTC"), html.EscapeString(link), html.EscapeString(code),
+		)
+		return tgPanel{
+			text:      text,
+			parseMode: "HTML",
+			protect:   true,
+			rows:      [][]tgButton{{{Text: "📋 Скопировать общую ссылку", Copy: &tgCopy{Text: link}}}},
+		}
+	case "revoke":
+		ih, ok := b.h.(tgInviteHub)
+		if !ok {
+			return tgText("Отзыв приглашений не поддерживается.")
+		}
+		n, err := ih.RevokeInvites(id)
+		if err != nil {
+			return tgText(err.Error())
+		}
+		if n == 0 {
+			return tgText("Активных приглашений не было.")
+		}
+		return tgText(fmt.Sprintf("Отозвано приглашений: %d.", n))
+	default:
+		return tgText("Использование:\n/invite — одноразовая ссылка (10 мин)\n/invite multi — общая ссылка на весь отряд (7 дней)\n/invite revoke — отозвать все приглашения")
+	}
+}
+
+func (b *tgBot) radioPanel(id, arg string) tgPanel {
+	rh, ok := b.h.(tgRadioHub)
+	if !ok {
+		return tgText("Токены радиостанции не поддерживаются.")
+	}
+	if strings.EqualFold(strings.TrimSpace(arg), "revoke") {
+		if err := rh.RevokeRadioToken(id); err != nil {
+			return tgText(err.Error())
+		}
+		return tgText("Токен eft-radio.exe отозван. Выпустить новый: /radio")
+	}
+	tok, err := rh.MintRadioToken(id)
+	if err != nil {
+		return tgText("Не удалось выпустить токен радиостанции. Попробуй позже.")
+	}
+	portal := strings.TrimRight(b.portalURL(), "/")
+	psCmd := fmt.Sprintf(`.\deploy\bridge.ps1 -PortalUrl %s -Token %s`, portal, tok)
+	text := fmt.Sprintf(
+		"📡 Личный токен для eft-radio.exe выпущен (прежний заменён). Никому не передавай!\n\nКоманда для PowerShell (Friend Mode):\n<code>%s</code>\n\nТокен отдельно: <code>%s</code>\nОтозвать токен: /radio revoke",
+		html.EscapeString(psCmd), html.EscapeString(tok),
+	)
+	return tgPanel{
+		text:      text,
+		parseMode: "HTML",
+		protect:   true,
+		rows: [][]tgButton{
+			{
+				{Text: "📋 Команда PowerShell", Copy: &tgCopy{Text: psCmd}},
+				{Text: "🔑 Токен", Copy: &tgCopy{Text: tok}},
+			},
+		},
+	}
+}
+
+func (b *tgBot) statusPanel(ctx context.Context, s State, compact bool) tgPanel {
+	if sh, ok := b.h.(tgStatusHub); ok {
+		return tgStatusPanel(sh.Status(ctx), s, compact)
+	}
+	return tgStatusPanel(StatusInfo{
+		BSGStatus:   "unknown",
+		CatalogMode: "local",
+		CatalogRows: len(b.h.Catalog().Guides),
+		Season:      s.Season,
+		AIOnline:    s.AI,
+	}, s, compact)
+}
+
+func (b *tgBot) cultistPanel(s State, compact bool) tgPanel {
+	if ch, ok := b.h.(tgCultistHub); ok {
+		return tgCultistPanel(ch.CultistInfo(), s, compact)
+	}
+	return tgCultistPanel(CultistInfo{
+		Threshold350k: 350001,
+		Threshold400k: 400000,
+		Season:        s.Season,
+	}, s, compact)
+}
+
+func (b *tgBot) doRefreshCatalog(ctx context.Context) (season string, rows int, guides int, err error) {
+	if rh, ok := b.h.(tgRefreshHub); ok {
+		return rh.RefreshCatalog(ctx)
+	}
+	srv, ok := b.h.(*server)
+	if !ok {
+		return "", 0, len(b.h.Catalog().Guides), fmt.Errorf("обновление каталога недоступно")
+	}
+	if refresher, ok := any(srv.idx).(CatalogRefresher); ok {
+		err = refresher.ForceRefresh(ctx)
+	} else {
+		err = srv.idx.Refresh(ctx)
+	}
+	srv.loadTasks()
+	if snap := srv.idx.current.Load(); snap != nil {
+		rows = len(snap.rows)
+	}
+	return srv.idx.Notice(), rows, len(srv.Catalog().Guides), err
+}
+
+func (b *tgBot) refreshCatalog(ctx context.Context, chat int64) {
+	if b.refreshing == nil {
+		b.refreshing = make(chan struct{}, 1)
+	}
+	select {
+	case b.refreshing <- struct{}{}:
+		b.send(ctx, chat, tgText("🔄 Обновляю справочник tarkov.dev…"))
+		go func() {
+			defer func() { <-b.refreshing }()
+			jobCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			defer cancel()
+			season, rows, guides, err := b.doRefreshCatalog(jobCtx)
+			if err != nil {
+				b.send(ctx, chat, tgText("Не удалось обновить справочник: "+err.Error()))
+				return
+			}
+			b.send(ctx, chat, tgText(fmt.Sprintf("✅ Справочник обновлён.\n%s\nЗаписей в базе: %d · карточек/заданий: %d", season, rows, guides)))
+		}()
+	default:
+		b.send(ctx, chat, tgText("Обновление справочника уже идёт. Подожди немного."))
+	}
+}
+
+func tgParseAFK(s State, arg string) (Action, string) {
+	fields := strings.Fields(arg)
+	if len(fields) == 0 {
+		return Action{}, "Укажи имя игрока: /afk <имя> [dead|out|alive|join|skip]"
+	}
+	mode := ""
+	nameQuery := arg
+	if len(fields) >= 2 {
+		switch strings.ToLower(fields[len(fields)-1]) {
+		case "dead", "погиб", "kia":
+			mode = "dead"
+			nameQuery = strings.Join(fields[:len(fields)-1], " ")
+		case "out", "вышел":
+			mode = "out"
+			nameQuery = strings.Join(fields[:len(fields)-1], " ")
+		case "alive", "жив":
+			mode = "alive"
+			nameQuery = strings.Join(fields[:len(fields)-1], " ")
+		case "run", "пробежка":
+			mode = "run"
+			nameQuery = strings.Join(fields[:len(fields)-1], " ")
+		case "join", "врейд", "идет", "идёт":
+			mode = "join"
+			nameQuery = strings.Join(fields[:len(fields)-1], " ")
+		case "skip", "снять", "afk", "афк":
+			mode = "skip"
+			nameQuery = strings.Join(fields[:len(fields)-1], " ")
+		}
+	}
+	q := norm(nameQuery)
+	var match *Player
+	for i := range s.Players {
+		pn := norm(s.Players[i].Name)
+		if pn == q {
+			match = &s.Players[i]
+			break
+		}
+		if match == nil && q != "" && strings.Contains(pn, q) {
+			match = &s.Players[i]
+		}
+	}
+	if match == nil {
+		return Action{}, "Игрок «" + nameQuery + "» не найден в отряде."
+	}
+	switch mode {
+	case "dead", "out", "alive", "run":
+		return Action{Kind: "status", Target: match.ID, Value: mode}, ""
+	case "join":
+		return Action{Kind: "join", Target: match.ID, On: true}, ""
+	case "skip":
+		return Action{Kind: "join", Target: match.ID, On: false}, ""
+	default:
+		// Default /afk <name> toggles participation (benches an AFK joined player).
+		return Action{Kind: "join", Target: match.ID, On: !match.Joined}, ""
+	}
 }
 
 func (b *tgBot) ask(ctx context.Context, chat int64, id, query string) {
@@ -243,19 +533,33 @@ func (b *tgBot) ask(ctx context.Context, chat int64, id, query string) {
 	}
 }
 
-func (b *tgBot) search(query string) tgPanel {
+func (b *tgBot) search(query string, compact bool) tgPanel {
 	if query == "" {
-		return tgText("Пример: /search ключ")
+		return tgText("Пример: /search Салева")
 	}
 	hits := b.h.Search(query)
 	if len(hits) == 0 {
 		return tgText("Не нашёл. Попробуй другое название.")
 	}
 	var t strings.Builder
-	for _, v := range hits[:min(5, len(hits))] {
-		fmt.Fprintf(&t, "%s\n%s\n%s\n\n", v.Title, tgClip(v.Text, 480), v.URL)
+	if compact {
+		fmt.Fprintf(&t, "🔎 %s:", query)
+		for _, v := range hits[:min(3, len(hits))] {
+			fmt.Fprintf(&t, "\n• %s — %s", v.Title, tgClip(v.Text, 120))
+		}
+		if len(hits) > 3 {
+			t.WriteString("\nПолный ответ — в личке: /search " + query)
+		}
+		return tgText(t.String())
 	}
-	return tgText(t.String())
+	for _, v := range hits[:min(5, len(hits))] {
+		fmt.Fprintf(&t, "%s\n%s", v.Title, tgClip(v.Text, 480))
+		if v.URL != "" {
+			t.WriteString("\n" + v.URL)
+		}
+		t.WriteString("\n\n")
+	}
+	return tgText(strings.TrimSpace(t.String()))
 }
 
 func tgFixed(op string) Action {
@@ -276,11 +580,31 @@ func tgFixed(op string) Action {
 
 func (b *tgBot) parseAction(cmd, arg string) (Action, string) {
 	switch cmd {
-	case "name", "goal", "keys":
+	case "name", "goal":
 		if arg == "-" && cmd != "name" {
 			arg = ""
 		}
 		return Action{Kind: cmd, Value: arg}, ""
+	case "keys":
+		trimmed := strings.TrimSpace(arg)
+		if trimmed == "-" {
+			return Action{Kind: "keys", Value: ""}, ""
+		}
+		if strings.HasPrefix(trimmed, "-") {
+			val := strings.TrimSpace(trimmed[1:])
+			if val == "" {
+				return Action{}, "Укажи ключ для удаления: /keys -Меченка"
+			}
+			return Action{Kind: "remove_key", Value: val}, ""
+		}
+		if strings.HasPrefix(trimmed, "+") {
+			val := strings.TrimSpace(trimmed[1:])
+			if val == "" {
+				return Action{}, "Укажи ключ для добавления: /keys +Меченка"
+			}
+			return Action{Kind: "add_key", Value: val}, ""
+		}
+		return Action{Kind: "add_key", Value: trimmed}, ""
 	case "map":
 		for _, m := range b.h.Catalog().Maps {
 			if strings.EqualFold(arg, m.ID) || strings.EqualFold(arg, m.Name) {

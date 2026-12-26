@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -57,13 +58,51 @@ type tgCheckpoint struct {
 	Card     int   `json:"card"`
 }
 
+// Optional v2.1 Hub capabilities implemented by *server (and mockable in tests).
+type tgUsernameHub interface {
+	BotUsername() string
+	SetBotUsername(name string)
+}
+
+type tgInviteHub interface {
+	InviteMulti(id string) (string, time.Time, error)
+	RevokeInvites(id string) (int64, error)
+}
+
+type tgRadioHub interface {
+	MintRadioToken(id string) (string, error)
+	RevokeRadioToken(id string) error
+}
+
+type tgStatusHub interface {
+	Status(ctx context.Context) StatusInfo
+}
+
+type tgCultistHub interface {
+	CultistInfo() CultistInfo
+}
+
+type tgWipeHub interface {
+	WipeSeason(adminID string) (State, error)
+}
+
+type tgRefreshHub interface {
+	RefreshCatalog(ctx context.Context) (season string, rows int, guides int, err error)
+}
+
+const tgGroupDebounce = 600 * time.Millisecond
+
 type tgBot struct {
 	h                      Hub
 	client                 *http.Client
 	endpoint, portal, path string
+	mu                     sync.RWMutex
+	username               string
 	tgCheckpoint
-	refresh <-chan time.Time
-	asking  chan struct{}
+	refresh     <-chan time.Time
+	asking      chan struct{}
+	refreshing  chan struct{}
+	lastCardRev int64
 }
 
 type tgParams map[string]any
@@ -75,6 +114,54 @@ type tgResult struct {
 	Parameters  struct {
 		Retry int `json:"retry_after"`
 	} `json:"parameters"`
+}
+
+func (b *tgBot) setUsername(name string) {
+	name = strings.TrimPrefix(strings.TrimSpace(name), "@")
+	if name == "" {
+		return
+	}
+	b.mu.Lock()
+	b.username = name
+	b.mu.Unlock()
+}
+
+func (b *tgBot) botUsername() string {
+	b.mu.RLock()
+	u := b.username
+	b.mu.RUnlock()
+	if u != "" {
+		return u
+	}
+	if uh, ok := b.h.(tgUsernameHub); ok {
+		if h := strings.TrimPrefix(strings.TrimSpace(uh.BotUsername()), "@"); h != "" {
+			return h
+		}
+	}
+	return "efthelper_bot"
+}
+
+func (b *tgBot) discoverMe(ctx context.Context) {
+	var me tgUser
+	res := b.call(ctx, "getMe", tgParams{}, &me)
+	if res.OK && me.Username != "" {
+		b.setUsername(me.Username)
+		if uh, ok := b.h.(tgUsernameHub); ok {
+			uh.SetBotUsername(me.Username)
+		}
+		log.Printf("Telegram: бот определён как @%s", b.botUsername())
+	}
+}
+
+func (b *tgBot) modifiers() []Modifier {
+	if srv, ok := b.h.(*server); ok && srv.idx != nil {
+		if p, ok := any(srv.idx).(ModifiersProvider); ok {
+			if live := p.SeasonModifiers(); len(live) > 0 {
+				return live
+			}
+		}
+	}
+	return season2Modifiers
 }
 
 // The request URL contains the credential. Never propagate HTTP errors or
@@ -208,9 +295,13 @@ func runTelegram(ctx context.Context, h Hub, token, baseURL, portalURL, dataDir 
 		baseURL = "https://api.telegram.org"
 	}
 	b := &tgBot{
-		h: h, endpoint: strings.TrimRight(baseURL, "/") + "/bot" + token + "/", portal: portalURL,
-		path: filepath.Join(dataDir, "telegram.json"), asking: make(chan struct{}, 1),
-		client: &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		h:          h,
+		endpoint:   strings.TrimRight(baseURL, "/") + "/bot" + token + "/",
+		portal:     portalURL,
+		path:       filepath.Join(dataDir, "telegram.json"),
+		asking:     make(chan struct{}, 1),
+		refreshing: make(chan struct{}, 1),
+		client:     &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 	data, err := os.ReadFile(b.path)
 	if os.IsNotExist(err) {
@@ -226,6 +317,7 @@ func runTelegram(ctx context.Context, h Hub, token, baseURL, portalURL, dataDir 
 		b.Offset = 0 // Telegram randomizes the next update ID after a week of inactivity.
 	}
 	batch, saved := make(chan []tgUpdate), make(chan int64)
+	go b.discoverMe(ctx)
 	go b.poll(ctx, b.Offset, batch, saved)
 	go b.menu(ctx)
 	changes := h.Updates()
@@ -256,7 +348,11 @@ func runTelegram(ctx context.Context, h Hub, token, baseURL, portalURL, dataDir 
 			}
 		case <-changes:
 			changes = h.Updates()
-			b.schedule(1500 * time.Millisecond)
+			if b.Group != 0 {
+				if cur := h.View(""); b.Card == 0 || cur.Revision != b.lastCardRev {
+					b.schedule(tgGroupDebounce)
+				}
+			}
 		case <-b.refresh:
 			b.refresh = nil
 			before := b.tgCheckpoint
@@ -269,24 +365,40 @@ func runTelegram(ctx context.Context, h Hub, token, baseURL, portalURL, dataDir 
 }
 
 func (b *tgBot) menu(ctx context.Context) {
-	commands := []tgParams{
+	privateCommands := []tgParams{
 		{"command": "raid", "description": "Карточка рейда и состав"},
-		{"command": "web", "description": "Войти на портал с картами"},
-		{"command": "quest", "description": "Взять задание или отметить сдачу"},
+		{"command": "web", "description": "Штаб: Mini App / 1-клик вход"},
+		{"command": "quest", "description": "Задания + 1-клик лут/ключи"},
+		{"command": "keys", "description": "Моя ключница (добавить/убрать)"},
 		{"command": "loot", "description": "Кому какой лут нужен"},
-		{"command": "need", "description": "Мой список покупок и находок"},
+		{"command": "need", "description": "Мой список лута и находок"},
+		{"command": "after", "description": "Итоги рейда (1-клик разбор)"},
 		{"command": "exit", "description": "Сверить выходы"},
+		{"command": "mods", "description": "Перки UNTAR (Сезон 2)"},
+		{"command": "cultist", "description": "Круг культистов (350k / 400k)"},
+		{"command": "status", "description": "Статус серверов BSG и базы"},
 		{"command": "search", "description": "Поиск по предметам и гайдам"},
 		{"command": "ask", "description": "Задать вопрос помощнику"},
-		{"command": "after", "description": "Разобрать итоги рейда"},
-		{"command": "help", "description": "Все команды и приглашения"},
+		{"command": "radio", "description": "Токен для eft-radio.exe"},
+		{"command": "squad", "description": "Состав отряда и AFK-контроль"},
+		{"command": "help", "description": "Все команды и админка"},
 	}
-	res := b.call(ctx, "setMyCommands", tgParams{"scope": tgParams{"type": "all_private_chats"}, "commands": commands}, nil)
+	res := b.call(ctx, "setMyCommands", tgParams{"scope": tgParams{"type": "all_private_chats"}, "commands": privateCommands}, nil)
 	if res.OK {
 		log.Print("Telegram: меню личных чатов обновлено")
 	} else {
 		log.Printf("Telegram: меню не установлено (код %d)", res.Code)
 	}
+	groupCommands := []tgParams{
+		{"command": "raid", "description": "Обновить карточку рейда"},
+		{"command": "search", "description": "Быстрый поиск: брать ли предмет?"},
+		{"command": "status", "description": "Статус серверов BSG и базы"},
+		{"command": "cultist", "description": "Круг культистов (350k / 400k)"},
+		{"command": "plan", "description": "Общий план и выходы"},
+		{"command": "loot", "description": "Кому какой лут нужен"},
+		{"command": "help", "description": "Справка по командам"},
+	}
+	b.call(ctx, "setMyCommands", tgParams{"scope": tgParams{"type": "all_group_chats"}, "commands": groupCommands}, nil)
 }
 
 func (b *tgBot) portalURL() string { return portalLink(b.portal, filepath.Dir(b.path)) }
@@ -344,18 +456,20 @@ func (b *tgBot) unbind(ctx context.Context) {
 	if b.Card != 0 {
 		b.edit(ctx, b.Group, b.Card, tgText("Штаб отключён."))
 	}
-	b.Group, b.Card, b.refresh = 0, 0, nil
+	b.Group, b.Card, b.refresh, b.lastCardRev = 0, 0, nil, 0
 }
 
 func (b *tgBot) updateCard(ctx context.Context) {
 	if !b.privateGroup(ctx, b.Group) {
 		return
 	}
-	card := b.raidPanel(b.h.View(""), true)
+	cur := b.h.View("")
+	card := b.raidPanel(cur, true)
 	var res tgResult
 	if b.Card != 0 {
 		res = b.edit(ctx, b.Group, b.Card, card)
 		if res.OK || strings.Contains(res.Description, "message is not modified") {
+			b.lastCardRev = cur.Revision
 			return
 		}
 		if res.Code == 400 && (strings.Contains(res.Description, "message to edit not found") || strings.Contains(res.Description, "message can't be edited")) {
@@ -364,6 +478,9 @@ func (b *tgBot) updateCard(ctx context.Context) {
 	}
 	if b.Card == 0 {
 		b.Card, res = b.send(ctx, b.Group, card)
+		if res.OK {
+			b.lastCardRev = cur.Revision
+		}
 	}
 	if !res.OK {
 		b.schedule(max(15*time.Second, time.Duration(res.Parameters.Retry)*time.Second))

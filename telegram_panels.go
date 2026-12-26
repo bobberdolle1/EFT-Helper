@@ -7,13 +7,20 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
+type tgWebApp struct {
+	URL string `json:"url"`
+}
+
 type tgButton struct {
-	Text string  `json:"text"`
-	Data string  `json:"callback_data,omitempty"`
-	Copy *tgCopy `json:"copy_text,omitempty"`
+	Text   string    `json:"text"`
+	Data   string    `json:"callback_data,omitempty"`
+	URL    string    `json:"url,omitempty"`
+	WebApp *tgWebApp `json:"web_app,omitempty"`
+	Copy   *tgCopy   `json:"copy_text,omitempty"`
 }
 
 type tgCopy struct {
@@ -21,8 +28,10 @@ type tgCopy struct {
 }
 
 type tgPanel struct {
-	text string
-	rows [][]tgButton
+	text      string
+	parseMode string
+	protect   bool
+	rows      [][]tgButton
 }
 
 func tgText(s string) tgPanel { return tgPanel{text: s} }
@@ -43,7 +52,14 @@ func tgClip(s string, limit int) string {
 }
 
 func (p tgPanel) params(chat int64) tgParams {
-	args := tgParams{"chat_id": chat, "text": tgClip(p.text, 4096), "link_preview_options": tgParams{"is_disabled": true}}
+	text := p.text
+	if p.parseMode == "" {
+		text = tgClip(text, 4096)
+	}
+	args := tgParams{"chat_id": chat, "text": text, "link_preview_options": tgParams{"is_disabled": true}}
+	if p.parseMode != "" {
+		args["parse_mode"] = p.parseMode
+	}
 	if len(p.rows) > 0 {
 		args["reply_markup"] = tgParams{"inline_keyboard": p.rows}
 	}
@@ -52,7 +68,9 @@ func (p tgPanel) params(chat int64) tgParams {
 
 func (b *tgBot) send(ctx context.Context, chat int64, panel tgPanel) (int, tgResult) {
 	args := panel.params(chat)
-	args["protect_content"] = true
+	if panel.protect {
+		args["protect_content"] = true
+	}
 	var msg tgMessage
 	res := b.call(ctx, "sendMessage", args, &msg)
 	return msg.ID, res
@@ -64,11 +82,28 @@ func (b *tgBot) edit(ctx context.Context, chat int64, msg int, panel tgPanel) tg
 	return b.call(ctx, "editMessageText", args, nil)
 }
 
+// tgStrictOp returns true ONLY for truly destructive/global operations that
+// must be guarded by global State.Revision (next raid reset and map switch).
+func tgStrictOp(op string) bool {
+	switch op {
+	case "reset", "choose", "recmap":
+		return true
+	}
+	return false
+}
+
 func (p *tgPanel) row(s State, labelsAndOps ...string) {
-	prefix := strconv.FormatInt(int64(s.Raid.Number), 36) + ":" + strconv.FormatInt(s.Revision, 36) + ":"
+	raidPart := strconv.FormatInt(int64(s.Raid.Number), 36)
+	revPart := strconv.FormatInt(s.Revision, 36)
 	row := make([]tgButton, 0, len(labelsAndOps)/2)
 	for i := 0; i < len(labelsAndOps); i += 2 {
-		row = append(row, tgButton{Text: tgClip(labelsAndOps[i], 56), Data: prefix + labelsAndOps[i+1]})
+		payload := labelsAndOps[i+1]
+		op, _ := tgSplit(payload)
+		rev := "-"
+		if tgStrictOp(op) {
+			rev = revPart
+		}
+		row = append(row, tgButton{Text: tgClip(labelsAndOps[i], 56), Data: raidPart + ":" + rev + ":" + payload})
 	}
 	p.rows = append(p.rows, row)
 }
@@ -77,7 +112,57 @@ func (p *tgPanel) home(s State) {
 	p.row(s, "К рейду", "raid", "Мои цели", "me", "План", "plan")
 }
 
-func tgPlayer(s State) Player { return *player(s, s.Me) }
+func tgPlayer(s State) Player {
+	if p := player(s, s.Me); p != nil {
+		return *p
+	}
+	return Player{}
+}
+
+func tgPlayerKeys(p Player) []string {
+	if len(p.KeyList) > 0 {
+		return p.KeyList
+	}
+	if strings.TrimSpace(p.Keys) != "" {
+		return splitKeyString(p.Keys)
+	}
+	return nil
+}
+
+func tgQuestBundle(g Guide) ([]GuideNeed, []string) {
+	needs, keys := g.Needs, g.Keys
+	if len(needs) == 0 && len(keys) == 0 {
+		needs, keys = lookupTaskDetails(g.ID)
+	}
+	return needs, keys
+}
+
+func tgSuggestedKeys(s State, c Catalog) []string {
+	v := tgPlayer(s)
+	owned := map[string]bool{}
+	for _, k := range tgPlayerKeys(v) {
+		owned[norm(k)] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, qid := range v.Tasks {
+		g := c.guide(qid)
+		if g == nil {
+			continue
+		}
+		_, keys := tgQuestBundle(*g)
+		for _, raw := range keys {
+			k := clean(raw)
+			nk := norm(k)
+			if k == "" || nk == "" || owned[nk] || seen[nk] {
+				continue
+			}
+			seen[nk] = true
+			out = append(out, k)
+		}
+	}
+	return out
+}
 
 func tgStatus(p Player, active bool) string {
 	if !p.Joined {
@@ -154,7 +239,11 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 		if v.Status == "alive" {
 			alive++
 		}
-		fmt.Fprintf(&text, "\n%s — %s", v.Name, tgStatus(v, s.Raid.Active))
+		badge := ""
+		if v.RadioOnline {
+			badge = " 📡"
+		}
+		fmt.Fprintf(&text, "\n%s%s — %s", v.Name, badge, tgStatus(v, s.Raid.Active))
 		if v.Goal != "" {
 			text.WriteString(" · " + tgClip(v.Goal, 100))
 		}
@@ -180,6 +269,9 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 	if !s.Raid.Active {
 		p.row(s, "Иду", "join", "Пропускаю", "skip")
 		p.row(s, "Готов", "ready", "Не готов", "wait")
+		if s.Raid.RecommendedMap != "" && s.Raid.RecommendedMap != s.Raid.Map {
+			p.row(s, "🎯 Карта по пересечению: "+tgMapName(c, s.Raid.RecommendedMap), "recmap "+tgRef(s.Raid.RecommendedMap))
+		}
 		if joined > 0 {
 			p.row(s, "Начать рейд", "launch")
 		}
@@ -197,13 +289,41 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 					break
 				}
 				text.WriteString("\n" + tgExitLine(e))
-				if group && !e.Closed {
-					idx := strconv.Itoa(i)
-					if e.Kind == "car" {
-						p.row(s, "Есть: "+e.Name, "yes "+idx, "Уехала", "close "+idx)
-					} else {
-						p.row(s, "Есть: "+e.Name, "yes "+idx)
+			}
+			if group {
+				// Keep mid-raid group keyboard crisp: <= 5 rows total (2 status/UN rows + <= 3 exit rows).
+				const maxGroupExitRows = 3
+				exitRows := 0
+				// First surface an open car extract with paired "Уехала" button.
+				for _, e := range s.Raid.Exits {
+					if exitRows >= maxGroupExitRows {
+						break
 					}
+					if !e.Closed && e.Kind == "car" {
+						ref := tgRef(norm(e.Name))
+						p.row(s, "✓ "+tgClip(e.Name, 22), "yes "+ref, "🚗 Уехала", "close "+ref)
+						exitRows++
+					}
+				}
+				// Then pack other open usable exits 2 per row.
+				var pair []string
+				for _, e := range s.Raid.Exits {
+					if exitRows >= maxGroupExitRows {
+						break
+					}
+					if e.Closed || e.Kind == "car" || (e.Kind == "solo" && s.Raid.Group) {
+						continue
+					}
+					ref := tgRef(norm(e.Name))
+					pair = append(pair, "✓ "+tgClip(e.Name, 24), "yes "+ref)
+					if len(pair) == 4 {
+						p.row(s, pair...)
+						pair = pair[:0]
+						exitRows++
+					}
+				}
+				if len(pair) > 0 && exitRows < maxGroupExitRows {
+					p.row(s, pair...)
 				}
 			}
 			text.WriteString("\n/exit — сверить, снять отметку, закрыть или добавить")
@@ -213,13 +333,18 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 		}
 	}
 	if group {
-		text.WriteString("\n\n/plan · /loot · /undo · /help\nЛичные кнопки: /raid в личке с ботом.")
+		text.WriteString("\n\n/search · /status · /cultist · /plan · /loot · /undo · /help\nЛичные кнопки: /raid в личке с ботом.")
 	} else {
 		me := tgPlayer(s)
 		fmt.Fprintf(&text, "\n\nТы: %s — %s", me.Name, tgStatus(me, s.Raid.Active))
 		p.row(s, "Мои цели", "me", "Задания", "quest", "Нужно", "need")
-		p.row(s, "Карта", "map", "План", "plan", "Лут отряда", "loot")
-		p.row(s, "Отменить моё действие", "undo", "Помощь", "help")
+		p.row(s, "🔑 Ключи", "keys", "🎛️ Перки", "mods", "Карта", "map")
+		p.row(s, "План", "plan", "Лут отряда", "loot", "Отмена", "undo")
+		if s.Admin {
+			p.row(s, "👥 Отряд (AFK)", "squad", "Помощь", "help")
+		} else {
+			p.row(s, "Помощь", "help")
+		}
 	}
 	p.text = text.String()
 	return p
@@ -228,7 +353,10 @@ func (b *tgBot) raidPanel(s State, group bool) tgPanel {
 func tgPersonal(s State, c Catalog) tgPanel {
 	v := tgPlayer(s)
 	var t strings.Builder
-	fmt.Fprintf(&t, "%s · %s\n/name ник\n\n/goal — цель: %s\n/keys — ключи: %s\nНапиши команду с текстом. Чтобы очистить, укажи -", v.Name, tgStatus(v, s.Raid.Active), v.Goal, v.Keys)
+	fmt.Fprintf(&t, "%s · %s\n/name ник\n\n/goal — цель: %s\n/keys — ключи: %s\nДля ключей: /keys +ключ, /keys -ключ или /keys для кнопок. «-» очищает цель.", v.Name, tgStatus(v, s.Raid.Active), v.Goal, v.Keys)
+	if len(v.Modifiers) > 0 {
+		fmt.Fprintf(&t, "\nПерки UNTAR: %d (баланс %+d)", len(v.Modifiers), v.ModifierFlags.Points)
+	}
 	t.WriteString("\n\nВ работе:")
 	for _, id := range v.Tasks {
 		t.WriteString("\n• " + tgGuideName(c, id))
@@ -238,8 +366,9 @@ func tgPersonal(s State, c Catalog) tgPanel {
 	}
 	t.WriteString("\n/quest название — поиск заданий")
 	p := tgText(t.String())
-	p.row(s, "Задания", "quest", "Мой лут", "need", "Выходы", "exit")
-	p.row(s, "К рейду", "raid", "После рейда", "after", "Отмена", "undo")
+	p.row(s, "Задания", "quest", "🔑 Ключи", "keys", "Мой лут", "need")
+	p.row(s, "🎛️ Перки", "mods", "Выходы", "exit", "Итоги", "after")
+	p.row(s, "К рейду", "raid", "Отмена", "undo me")
 	return p
 }
 
@@ -286,8 +415,10 @@ func tgExits(s State, page int) tgPanel {
 		p.text += "\nНет вариантов. Добавьте вручную."
 	}
 	start, end := tgPage(page, len(exits))
+	curPage := strconv.Itoa(start / tgPageSize)
 	for i := start; i < end; i++ {
-		e, idx := exits[i], strconv.Itoa(i)
+		e := exits[i]
+		ref := tgRef(norm(e.Name))
 		p.text += "\n\n" + tgExitLine(e)
 		var confirmed []string
 		for _, other := range s.Players {
@@ -299,17 +430,18 @@ func tgExits(s State, page int) tgPanel {
 			p.text += "\nЕсть: " + strings.Join(confirmed, ", ")
 		}
 		var row []string
-		if s.Raid.Active && v.Joined && v.Status == "alive" && !e.Closed {
+		canConfirm := !e.Closed && (v.Joined || s.Raid.Active) && (!s.Raid.Active || v.Status == "alive")
+		if canConfirm {
 			if slices.Contains(v.Exits, e.Name) {
-				row = append(row, "Снять: "+e.Name, "no "+idx)
+				row = append(row, "Снять: "+e.Name, "no "+ref+" "+curPage)
 			} else {
-				row = append(row, "Есть: "+e.Name, "yes "+idx)
+				row = append(row, "Есть: "+e.Name, "yes "+ref+" "+curPage)
 			}
 		}
 		if e.Closed {
-			row = append(row, "Открыть: "+e.Name, "open "+idx)
+			row = append(row, "Открыть: "+e.Name, "open "+ref+" "+curPage)
 		} else {
-			row = append(row, "Закрыть: "+e.Name, "close "+idx)
+			row = append(row, "Закрыть: "+e.Name, "close "+ref+" "+curPage)
 		}
 		p.row(s, row...)
 	}
@@ -356,26 +488,32 @@ func tgLoot(s State, page int) tgPanel {
 func tgNeeds(s State, after bool, page int) tgPanel {
 	v := tgPlayer(s)
 	op := "need"
+	start, end := tgPage(page, len(v.Needs))
+	curPage := strconv.Itoa(start / tgPageSize)
 	p := tgText("Мой список · сколько ещё нужно\n/need 2 fir Салева — с FIR, без fir — любые\n/need 0 Салева — убрать\n/found 1 Салева — сколько в руках сейчас")
 	if after {
 		op = "after"
 		p.text = "Итоги: " + tgStatus(v, s.Raid.Active) + ". Проверь в схроне FIR и зачёт заданий. «Вынес» спишет всё найденное из нужного, «Сброс» — только отметку находки. Частично: /settle 1 Салева"
+		if v.ModifierFlags.FIRPouch {
+			p.text += "\n🛡️ Активен Epsilon X (FIR в подсумке): кнопка «Погиб — сбросить» сохранит FIR-находки в подсумке."
+		}
+		p.row(s, "✅ Вышел — зачесть всё", "settleS "+curPage, "💀 Погиб — сбросить", "settleD "+curPage)
 		if s.Raid.Active {
-			p.row(s, "Вышел", "afterOut", "Погиб", "afterDead", "Пробежка", "afterRun")
+			p.row(s, "Вышел", "afterOut "+curPage, "Погиб", "afterDead "+curPage, "Пробежка", "afterRun "+curPage)
 		}
 	}
-	start, end := tgPage(page, len(v.Needs))
 	for i := start; i < end; i++ {
-		n, idx := v.Needs[i], strconv.Itoa(i)
+		n := v.Needs[i]
+		ref := tgRef(norm(n.Item))
 		p.text += "\n\n" + tgNeedLine(n)
 		if after && n.Found > 0 {
-			p.row(s, fmt.Sprintf("Вынес %d: %s", n.Found, n.Item), "take "+idx, "Сброс: "+n.Item, "discard "+idx)
+			p.row(s, fmt.Sprintf("Вынес %d: %s", n.Found, n.Item), "take "+ref+" "+curPage, "Сброс: "+n.Item, "discard "+ref+" "+curPage)
 		} else if !after && s.Raid.Active {
-			p.row(s, "+1: "+n.Item, "inc "+idx, "−1: "+n.Item, "dec "+idx)
+			p.row(s, "+1: "+n.Item, "inc "+ref+" "+curPage, "−1: "+n.Item, "dec "+ref+" "+curPage)
 		}
 	}
 	p.pages(s, op, start, end, len(v.Needs))
-	p.row(s, "Задания", "quest", "Лут отряда", "loot", "Отменить", "undo")
+	p.row(s, "Задания", "quest", "Лут отряда", "loot", "Отменить", "undo "+op+" "+curPage)
 	if after {
 		p.row(s, "Находки", "need", "Новый сбор", "next")
 	} else {
@@ -385,11 +523,47 @@ func tgNeeds(s State, after bool, page int) tgPanel {
 	return p
 }
 
+func tgKeys(s State, c Catalog, page int) tgPanel {
+	v := tgPlayer(s)
+	keys := tgPlayerKeys(v)
+	suggested := tgSuggestedKeys(s, c)
+	var t strings.Builder
+	t.WriteString("🔑 Моя ключница\n/keys +ключ — добавить · /keys -ключ — убрать · /keys - — очистить всё")
+	if len(keys) == 0 {
+		t.WriteString("\n\nКлючей пока нет.")
+	} else {
+		fmt.Fprintf(&t, "\n\nС собой (%d): нажми на ключ, чтобы убрать.", len(keys))
+	}
+	start, end := tgPage(page, len(keys))
+	curPage := strconv.Itoa(start / tgPageSize)
+	p := tgPanel{}
+	for _, k := range keys[start:end] {
+		t.WriteString("\n• " + k)
+		p.row(s, "✕ "+tgClip(k, 48), "kdel "+tgRef(norm(k))+" "+curPage)
+	}
+	p.pages(s, "keys", start, end, len(keys))
+	if len(suggested) > 0 {
+		t.WriteString("\n\nНужны по активным заданиям (1 клик добавить):")
+		limit := min(4, len(suggested))
+		for _, k := range suggested[:limit] {
+			t.WriteString("\n+ " + k)
+			p.row(s, "+ 🔑 "+tgClip(k, 46), "kadd "+tgRef(norm(k))+" "+curPage)
+		}
+	}
+	p.text = t.String()
+	p.row(s, "Задания", "quest", "Мои цели", "me")
+	p.home(s)
+	return p
+}
+
 // Stable references keep names and long guide IDs out of the 64-byte payload.
 func tgRef(id string) string { return hex.EncodeToString(digest(id)[:8]) }
 
 func tgMaps(s State, c Catalog) tgPanel {
 	p := tgText("Карта: " + tgMapName(c, s.Raid.Map) + ". Изменить можно до старта: /map название\n/pin 25 50 Сбор — проценты слева и сверху. /unpin код — удалить.")
+	if !s.Raid.Active && s.Raid.RecommendedMap != "" && s.Raid.RecommendedMap != s.Raid.Map {
+		p.row(s, "🎯 Карта по пересечению: "+tgMapName(c, s.Raid.RecommendedMap), "choose "+tgRef(s.Raid.RecommendedMap))
+	}
 	for _, m := range c.Maps {
 		if m.ID == s.Raid.Map && m.URL != "" {
 			p.text += "\n" + m.URL
@@ -436,6 +610,7 @@ func tgQuests(s State, c Catalog, page int, query string) tgPanel {
 		return score(a) - score(b)
 	})
 	start, end := tgPage(page, len(list))
+	curPage := strconv.Itoa(start / tgPageSize)
 	if len(list) == 0 {
 		p.text += "\nСовпадений нет."
 	}
@@ -443,13 +618,21 @@ func tgQuests(s State, c Catalog, page int, query string) tgPanel {
 		p.text += "\nПервые пять совпадений; уточни запрос."
 	}
 	for _, g := range list[start:end] {
+		ref := tgRef(g.ID)
+		taken := slices.Contains(v.Tasks, g.ID)
+		done := slices.Contains(v.Done, g.ID)
 		label := g.Title
-		if slices.Contains(v.Tasks, g.ID) {
+		if taken {
 			label = "В работе · " + label
-		} else if slices.Contains(v.Done, g.ID) {
+		} else if done {
 			label = "Сдано · " + label
 		}
-		p.row(s, label, "guide "+tgRef(g.ID))
+		needs, keys := tgQuestBundle(g)
+		if !taken && !done && (len(needs) > 0 || len(keys) > 0) {
+			p.row(s, tgClip(label, 34), "guide "+ref+" "+curPage, "📦 +лут/ключи", "bundle "+ref+" "+curPage)
+		} else {
+			p.row(s, label, "guide "+ref+" "+curPage)
+		}
 	}
 	if query == "" {
 		p.pages(s, "quest", start, end, len(list))
@@ -460,18 +643,243 @@ func tgQuests(s State, c Catalog, page int, query string) tgPanel {
 	return p
 }
 
-func tgGuidePanel(s State, g Guide) tgPanel {
+func tgGuidePanel(s State, g Guide, page int) tgPanel {
 	v := tgPlayer(s)
-	p := tgText(g.Title + "\n" + g.Text + "\n" + g.URL)
-	ref := tgRef(g.ID)
-	if slices.Contains(v.Done, g.ID) {
-		p.row(s, "Вернуть в работу", "reopen "+ref)
-	} else if slices.Contains(v.Tasks, g.ID) {
-		p.row(s, "Сдал", "done "+ref, "Убрать", "drop "+ref)
-	} else {
-		p.row(s, "Взять задание", "task "+ref)
+	var t strings.Builder
+	t.WriteString(g.Title)
+	if g.Trader != "" {
+		t.WriteString(" · " + g.Trader)
 	}
-	p.row(s, "Задания", "quest", "Итоги", "after")
+	if g.MinLevel > 0 {
+		fmt.Fprintf(&t, " (от %d ур.)", g.MinLevel)
+	}
+	if g.Text != "" {
+		t.WriteString("\n" + g.Text)
+	}
+	needs, keys := tgQuestBundle(g)
+	if len(needs) > 0 {
+		var parts []string
+		for _, n := range needs {
+			item := fmt.Sprintf("%s ×%d", n.Item, n.Count)
+			if n.FIR {
+				item += " (FIR)"
+			}
+			parts = append(parts, item)
+		}
+		t.WriteString("\nПредметы: " + strings.Join(parts, ", "))
+	}
+	if len(keys) > 0 {
+		t.WriteString("\nКлючи: " + strings.Join(keys, ", "))
+	}
+	if g.URL != "" {
+		t.WriteString("\n" + g.URL)
+	}
+	p := tgText(t.String())
+	ref := tgRef(g.ID)
+	pageStr := strconv.Itoa(max(0, page))
+	hasBundle := len(needs) > 0 || len(keys) > 0
+	if slices.Contains(v.Done, g.ID) {
+		p.row(s, "Вернуть в работу", "reopen "+ref+" "+pageStr)
+	} else if slices.Contains(v.Tasks, g.ID) {
+		p.row(s, "Сдал", "done "+ref+" "+pageStr, "Убрать", "drop "+ref+" "+pageStr)
+		if hasBundle {
+			p.row(s, "📦 Добавить лут/ключи", "bundle "+ref+" "+pageStr)
+		}
+	} else {
+		if hasBundle {
+			p.row(s, "Взять задание", "task "+ref+" "+pageStr, "📦 Взять + лут/ключи", "bundle "+ref+" "+pageStr)
+		} else {
+			p.row(s, "Взять задание", "task "+ref+" "+pageStr)
+		}
+	}
+	p.row(s, "‹ К заданиям", "quest "+pageStr, "Итоги", "after")
 	p.home(s)
+	return p
+}
+
+// Key squad-affecting Season 2 UNTAR modifiers exposed as 1-tap toggles in /mods.
+var tgQuickModIDs = []string{
+	"enhanced-secure-container",
+	"no-flea-market",
+	"peacekeepers-insurance",
+	"lockpicker",
+	"safecracker",
+	"no-scav-runs",
+	"broken-secure-container",
+}
+
+func tgModsPanel(s State, mods []Modifier, portal string) tgPanel {
+	v := tgPlayer(s)
+	byID := make(map[string]Modifier, len(mods))
+	for _, m := range mods {
+		byID[m.ID] = m
+	}
+	var t strings.Builder
+	fmt.Fprintf(&t, "🎛️ Модификаторы UNTAR (Сезон 2)\nБаланс очков: %+d", v.ModifierFlags.Points)
+	if v.ModifierFlags.Points < 0 {
+		t.WriteString(" ⚠️ (нужен баланс ≥ 0)")
+	}
+	if len(v.Modifiers) == 0 {
+		t.WriteString("\nАктивные перки: пока не выбраны.")
+	} else {
+		t.WriteString("\nАктивные:")
+		for _, id := range v.Modifiers {
+			if m, ok := byID[id]; ok {
+				fmt.Fprintf(&t, "\n• %s (%+d)", m.Name, m.Points)
+			} else {
+				t.WriteString("\n• " + id)
+			}
+		}
+	}
+	portal = strings.TrimRight(portal, "/")
+	if portal != "" {
+		t.WriteString("\n\nВсе 56 перков и конструктор билда — в веб-Штабе:\n" + portal)
+	}
+	p := tgText(t.String())
+	for _, id := range tgQuickModIDs {
+		m, ok := byID[id]
+		if !ok {
+			continue
+		}
+		mark := "⬜ "
+		if slices.Contains(v.Modifiers, id) {
+			mark = "✅ "
+		}
+		label := fmt.Sprintf("%s%s (%+d)", mark, tgClip(m.Name, 36), m.Points)
+		p.row(s, label, "mtog "+tgRef(id))
+	}
+	if strings.HasPrefix(portal, "https://") {
+		p.rows = append(p.rows, []tgButton{{Text: "📱 Конструктор всех 56 перков", WebApp: &tgWebApp{URL: portal}}})
+	}
+	p.home(s)
+	return p
+}
+
+func tgSquadPanel(s State, page int) tgPanel {
+	var t strings.Builder
+	t.WriteString("👥 Состав отряда")
+	if s.Admin {
+		t.WriteString(" · AFK-контроль командира\nКоманда: /afk <имя> [dead|out|join]")
+	}
+	start, end := tgPage(page, len(s.Players))
+	curPage := strconv.Itoa(start / tgPageSize)
+	p := tgPanel{}
+	for _, pl := range s.Players[start:end] {
+		badge := ""
+		if pl.RadioOnline {
+			badge = " 📡"
+		}
+		fmt.Fprintf(&t, "\n• %s%s — %s", pl.Name, badge, tgStatus(pl, s.Raid.Active))
+		if !s.Admin {
+			continue
+		}
+		ref := tgRef(pl.ID)
+		if !s.Raid.Active {
+			if pl.Joined {
+				p.row(s, "🪑 Снять AFK: "+pl.Name, "afk "+ref+" "+curPage)
+			} else {
+				p.row(s, "➕ В рейд: "+pl.Name, "afkin "+ref+" "+curPage)
+			}
+		} else {
+			if pl.Joined {
+				p.row(s, "💀 "+tgClip(pl.Name, 14), "aset "+ref+" dead "+curPage, "✅ Вышел", "aset "+ref+" out "+curPage, "🪑 Снять", "afk "+ref+" "+curPage)
+			} else {
+				p.row(s, "➕ Вернуть в рейд: "+pl.Name, "afkin "+ref+" "+curPage)
+			}
+		}
+	}
+	p.text = t.String()
+	p.pages(s, "squad", start, end, len(s.Players))
+	p.home(s)
+	return p
+}
+
+func tgWipePanel(s State) tgPanel {
+	season := max(1, s.SeasonID)
+	text := fmt.Sprintf(
+		"⚠️ Сброс сезона (Сезон #%d → #%d)\n\nБудет сделан бэкап БД и архив сезона. Сбросятся задания, списки лута, ключи, перки UNTAR, правки выходов и счётчик рейдов.\n\nСохранятся: состав отряда, привязки Telegram, веб-сессии и токены радиостанции.",
+		season, season+1,
+	)
+	p := tgText(text)
+	p.row(s, fmt.Sprintf("⚠️ Подтвердить вайп сезона #%d", season), "wipec "+strconv.Itoa(season), "Отмена", "raid")
+	return p
+}
+
+func tgStatusPanel(st StatusInfo, s State, compact bool) tgPanel {
+	bsgIcon := "⚪"
+	bsgLabel := st.BSGStatus
+	switch st.BSGStatus {
+	case "online":
+		bsgIcon, bsgLabel = "🟢", "онлайн"
+	case "updating":
+		bsgIcon, bsgLabel = "🟡", "обновление"
+	case "unstable":
+		bsgIcon, bsgLabel = "🟠", "нестабильно"
+	case "offline":
+		bsgIcon, bsgLabel = "🔴", "техработы"
+	case "", "unknown":
+		bsgIcon, bsgLabel = "⚪", "нет данных"
+	}
+	catMode := "локальный"
+	switch st.CatalogMode {
+	case "pvp-season":
+		catMode = "UNTAR Control"
+	case "regular":
+		catMode = "Regular PvP"
+	}
+	catFresh := "не синхронизирован"
+	if st.CatalogTime > 0 {
+		catFresh = time.Unix(st.CatalogTime, 0).UTC().Format("02.01 15:04 UTC")
+	}
+	var t strings.Builder
+	fmt.Fprintf(&t, "%s BSG: %s", bsgIcon, bsgLabel)
+	if st.BSGMessage != "" {
+		t.WriteString(" — " + tgClip(st.BSGMessage, 120))
+	}
+	fmt.Fprintf(&t, "\n📚 База: %s · %d зап. · %s", catMode, st.CatalogRows, catFresh)
+	aiLabel := "офлайн"
+	if st.AIOnline {
+		aiLabel = "онлайн"
+	}
+	fmt.Fprintf(&t, "\n📡 Радио онлайн: %d · 🤖 ИИ: %s", st.RadioActive, aiLabel)
+	if !compact && st.Season != "" {
+		t.WriteString("\n" + st.Season)
+	}
+	p := tgText(t.String())
+	if !compact {
+		p.home(s)
+	}
+	return p
+}
+
+func tgCultistPanel(info CultistInfo, s State, compact bool) tgPanel {
+	var t strings.Builder
+	t.WriteString("🔮 Круг культистов (Cultist Circle)\n")
+	fmt.Fprintf(&t, "• ≥ %d ₽ базовой цены → 14 ч (ценный лут)\n", info.Threshold350k)
+	fmt.Fprintf(&t, "• ≥ %d ₽ базовой цены → 25%% шанс 6 ч (FIR для активных квестов/убежища, 75%% — 14 ч)", info.Threshold400k)
+	if len(info.Candidates) > 0 {
+		t.WriteString("\n\nТоп-варианты по базовой ценности:")
+		limit := min(5, len(info.Candidates))
+		if compact {
+			limit = min(3, len(info.Candidates))
+		}
+		for _, c := range info.Candidates[:limit] {
+			line := "\n• " + c.Title
+			if c.BaseValue > 0 {
+				line += fmt.Sprintf(" (~%dk ₽)", c.BaseValue/1000)
+			}
+			if c.Price != "" {
+				line += " · " + c.Price
+			}
+			t.WriteString(line)
+		}
+	}
+	if !compact && len(info.Notes) > 0 {
+		t.WriteString("\n\n" + info.Notes[len(info.Notes)-1])
+	}
+	p := tgText(t.String())
+	if !compact {
+		p.home(s)
+	}
 	return p
 }
