@@ -3,8 +3,10 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -12,6 +14,12 @@ var errStale = errors.New("Этот рейд уже закончился. Отк
 
 func clean(s string) string        { return strings.Join(strings.Fields(s), " ") }
 func valid(s string, max int) bool { return s != "" && utf8.RuneCountInString(s) <= max }
+func validCoord(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 100
+}
+func validFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
 func norm(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch r {
@@ -66,45 +74,154 @@ func (s State) participants() int {
 	}
 	return n
 }
+
+// buildMapExits merges base catalog candidate exits with season-persistent squad overrides.
+func (s *State) buildMapExits(loc *Location) []Exit {
+	exits := slices.Clone(loc.Exits)
+	if s.ExitOverrides == nil {
+		return exits
+	}
+	for _, ov := range s.ExitOverrides[loc.ID] {
+		i := slices.IndexFunc(exits, func(e Exit) bool { return norm(e.Name) == norm(ov.Name) })
+		if ov.Removed {
+			if i >= 0 {
+				exits = slices.Delete(exits, i, i+1)
+			}
+			continue
+		}
+		if i >= 0 {
+			exits[i].Kind = ov.Kind
+			if ov.Note != "" {
+				exits[i].Note = ov.Note
+			}
+		} else {
+			exits = append(exits, Exit{Name: ov.Name, Kind: ov.Kind, Note: ov.Note})
+		}
+	}
+	return exits
+}
+
+func (s *State) upsertExitOverride(mapID string, ov ExitOverride) {
+	if s.ExitOverrides == nil {
+		s.ExitOverrides = map[string][]ExitOverride{}
+	}
+	list := s.ExitOverrides[mapID]
+	i := slices.IndexFunc(list, func(cur ExitOverride) bool { return norm(cur.Name) == norm(ov.Name) })
+	if i >= 0 {
+		list[i] = ov
+	} else {
+		list = append(list, ov)
+	}
+	s.ExitOverrides[mapID] = list
+}
+
+func (s *State) removeExitOverride(mapID, name string) bool {
+	if s.ExitOverrides == nil {
+		return false
+	}
+	list := s.ExitOverrides[mapID]
+	i := slices.IndexFunc(list, func(cur ExitOverride) bool { return norm(cur.Name) == norm(name) })
+	if i < 0 {
+		return false
+	}
+	list = slices.Delete(list, i, i+1)
+	if len(list) == 0 {
+		delete(s.ExitOverrides, mapID)
+	} else {
+		s.ExitOverrides[mapID] = list
+	}
+	return true
+}
+
+// setMap resets raid-scoped fields for the chosen map while preserving:
+// - season-persistent exit overrides on that map
+// - unsettled Found loot counts (players settle explicitly in /after or settle_all)
 func (s *State) setMap(loc *Location) {
-	s.Raid = Raid{Number: s.Raid.Number, Map: loc.ID, Exits: slices.Clone(loc.Exits)}
+	s.Raid = Raid{Number: s.Raid.Number, Map: loc.ID, Exits: s.buildMapExits(loc)}
+	s.Positions = nil
 	for i := range s.Players {
 		p := &s.Players[i]
 		p.Ready, p.Hostile, p.Status, p.Exits = false, false, "alive", nil
-		for k := range p.Needs {
-			p.Needs[k].Found = 0
-		}
 	}
+}
+
+// strictRevision returns true for destructive/global or non-idempotent delta
+// actions (next, map, settle, settle_all) so double-clicks across devices never
+// double-subtract loot or reset a new raid, while non-conflicting player actions
+// (confirm, join, status, pin, need, task, key) succeed concurrently!
+func strictRevision(kind string) bool {
+	switch kind {
+	case "next", "map", "settle", "settle_all":
+		return true
+	}
+	return false
 }
 
 // Apply only to a private, uncommitted copy of the snapshot.
 func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
-	p := player(*s, id)
-	if p == nil {
+	actor := player(*s, id)
+	if actor == nil {
 		return errAccess
 	}
 	r := &s.Raid
 	if r.Number != a.Raid {
 		return errStale
 	}
+	// Resolve target player (admin can target AFK teammates for join/ready/status/hostile).
+	p := actor
+	if a.Target != "" && a.Target != id {
+		if !admin {
+			return errAccess
+		}
+		switch a.Kind {
+		case "join", "ready", "status", "hostile":
+		default:
+			return errors.New("Админ может менять только участие, готовность и статус другого игрока")
+		}
+		p = player(*s, a.Target)
+		if p == nil {
+			return errors.New("Игрок не найден")
+		}
+	}
 	v := clean(a.Value)
 	if utf8.RuneCountInString(v) > 160 {
 		return errors.New("Слишком длинная запись: максимум 160 знаков")
 	}
 	switch a.Kind {
-	case "map", "launch", "next", "addExit", "closeExit", "pin", "unpin":
-		if !p.Joined && !admin {
+	case "map", "launch", "next", "addExit", "closeExit", "pin", "unpin", "remove_exit_override":
+		if !actor.Joined && !admin {
 			return errors.New("Сначала вступи в рейд")
 		}
 	}
 	switch a.Kind {
-	case "confirm", "status", "hostile", "found":
-		if !r.Active || !p.Joined {
-			return errors.New("Нужно быть участником текущего рейда")
+	case "status", "hostile", "found":
+		if !r.Active {
+			return errors.New("Рейд ещё не запущен")
 		}
-	case "join", "ready", "map", "launch":
+		// Smoothly auto-join active players so mid-raid taps never hit a hard lock.
+		if !p.Joined && a.Target == "" {
+			p.Joined = true
+			if s.participants() > 1 {
+				r.Group = true
+			}
+		} else if !p.Joined {
+			return errors.New("Игрок не участвует в текущем рейде")
+		}
+	case "confirm", "confirm_preset":
+		// Allowed both pre-raid (lobby) and mid-raid; auto-join caller if active.
+		if !p.Joined {
+			if r.Active && a.Target == "" {
+				p.Joined = true
+				if s.participants() > 1 {
+					r.Group = true
+				}
+			} else if !admin {
+				return errors.New("Сначала вступи в рейд")
+			}
+		}
+	case "ready", "map", "launch":
 		if r.Active {
-			return errors.New("Состав и карта зафиксированы до конца рейда")
+			return errors.New("Карта зафиксирована до конца рейда")
 		}
 	}
 	switch a.Kind {
@@ -114,9 +231,17 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 		}
 		p.Name = v
 	case "join":
+		// Works both in lobby AND for late-join / admin benching during active raid.
 		p.Joined = a.On
 		if !a.On {
 			p.Ready = false
+		} else if r.Active {
+			if p.Status == "" {
+				p.Status = "alive"
+			}
+			if s.participants() > 1 {
+				r.Group = true
+			}
 		}
 	case "ready":
 		if !p.Joined {
@@ -126,7 +251,37 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 	case "goal":
 		p.Goal = v
 	case "keys":
-		p.Keys = v
+		p.KeyList = splitKeyString(v)
+		syncPlayerKeys(p)
+	case "add_key", "remove_key", "toggle_key":
+		if !valid(v, 64) || norm(v) == "" {
+			return errors.New("Название ключа: 1–64 знака")
+		}
+		syncPlayerKeys(p)
+		idx := slices.IndexFunc(p.KeyList, func(k string) bool { return norm(k) == norm(v) })
+		switch a.Kind {
+		case "add_key":
+			if idx < 0 {
+				if len(p.KeyList) >= 60 {
+					return errors.New("В ключнице уже 60 ключей")
+				}
+				p.KeyList = append(p.KeyList, v)
+			}
+		case "remove_key":
+			if idx >= 0 {
+				p.KeyList = slices.Delete(p.KeyList, idx, idx+1)
+			}
+		case "toggle_key":
+			if idx >= 0 {
+				p.KeyList = slices.Delete(p.KeyList, idx, idx+1)
+			} else {
+				if len(p.KeyList) >= 60 {
+					return errors.New("В ключнице уже 60 ключей")
+				}
+				p.KeyList = append(p.KeyList, v)
+			}
+		}
+		syncPlayerKeys(p)
 	case "task", "done":
 		g := c.guide(v)
 		if g == nil || g.Kind != "quest" {
@@ -141,6 +296,45 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 				p.Done = toggle(p.Done, v, false)
 			}
 		}
+	case "add_quest_bundle":
+		g := c.guide(v)
+		if g == nil || g.Kind != "quest" {
+			return errors.New("Задание не найдено")
+		}
+		if a.On {
+			p.Tasks = toggle(p.Tasks, v, true)
+			p.Done = toggle(p.Done, v, false)
+		}
+		needs, keys := g.Needs, g.Keys
+		if len(needs) == 0 && len(keys) == 0 {
+			if pNeeds, pKeys := lookupTaskDetails(g.ID); len(pNeeds) > 0 || len(pKeys) > 0 {
+				needs, keys = pNeeds, pKeys
+			}
+		}
+		for _, gn := range needs {
+			item := clean(gn.Item)
+			if !valid(item, 64) || norm(item) == "" || gn.Count <= 0 {
+				continue
+			}
+			addOrMergeNeed(p, Need{
+				Item:   item,
+				ItemID: gn.ItemID,
+				Source: g.ID,
+				Count:  min(99, gn.Count),
+				FIR:    gn.FIR,
+			})
+		}
+		syncPlayerKeys(p)
+		for _, k := range keys {
+			k = clean(k)
+			if !valid(k, 64) || norm(k) == "" {
+				continue
+			}
+			if !slices.ContainsFunc(p.KeyList, func(cur string) bool { return norm(cur) == norm(k) }) && len(p.KeyList) < 60 {
+				p.KeyList = append(p.KeyList, k)
+			}
+		}
+		syncPlayerKeys(p)
 	case "need", "found", "settle":
 		if !valid(v, 64) || norm(v) == "" || a.Count < 0 || a.Count > 99 {
 			return errors.New("Проверь предмет (до 64 знаков) и количество (0–99)")
@@ -154,7 +348,7 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 				if len(p.Needs) >= 40 {
 					return errors.New("В списке уже 40 предметов")
 				}
-				p.Needs = append(p.Needs, Need{Item: v, Count: a.Count, FIR: a.On})
+				p.Needs = append(p.Needs, Need{Item: v, ItemID: clean(a.Extra), Count: a.Count, FIR: a.On})
 			} else if a.Count == 0 {
 				p.Needs = slices.Delete(p.Needs, i, i+1)
 			} else {
@@ -162,6 +356,9 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 				n.Count = a.Count
 				n.Found = min(n.Found, n.Count)
 				n.FIR = a.On
+				if a.Extra != "" {
+					n.ItemID = clean(a.Extra)
+				}
 			}
 		} else {
 			if i < 0 {
@@ -181,6 +378,45 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 				}
 			}
 		}
+	case "settle_all":
+		mode := strings.ToLower(v)
+		switch mode {
+		case "survived":
+			kept := p.Needs[:0]
+			for _, n := range p.Needs {
+				if n.Found > 0 {
+					n.Count -= min(n.Found, n.Count)
+					n.Found = 0
+				}
+				if n.Count > 0 {
+					kept = append(kept, n)
+				}
+			}
+			p.Needs = kept
+			if r.Active && p.Joined {
+				p.Status = "out"
+			}
+		case "dead":
+			keepFIRInPouch := a.On && p.ModifierFlags.FIRPouch
+			for i := range p.Needs {
+				if keepFIRInPouch && p.Needs[i].FIR {
+					continue
+				}
+				p.Needs[i].Found = 0
+			}
+			if r.Active && p.Joined {
+				p.Status = "dead"
+			}
+		default:
+			return errors.New("Укажи режим разбора: survived или dead")
+		}
+	case "set_modifiers":
+		ids, flags, problem := computeModifierFlags(a.Items)
+		if problem != "" {
+			return errors.New(problem)
+		}
+		p.Modifiers = ids
+		p.ModifierFlags = flags
 	case "status":
 		switch v {
 		case "alive", "dead", "out", "run":
@@ -209,7 +445,13 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			return errors.New("Вы уже в лобби")
 		}
 		r.Number++
-		s.setMap(c.location(r.Map))
+		loc := c.location(r.Map)
+		if loc == nil && len(c.Maps) > 0 {
+			loc = &c.Maps[0]
+		}
+		if loc != nil {
+			s.setMap(loc)
+		}
 	case "addExit", "closeExit", "confirm":
 		i := slices.IndexFunc(r.Exits, func(e Exit) bool { return norm(e.Name) == norm(v) })
 		if a.Kind == "addExit" {
@@ -223,12 +465,14 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			}
 			if i == -1 {
 				r.Exits = append(r.Exits, Exit{Name: v, Kind: a.Extra})
+				s.upsertExitOverride(r.Map, ExitOverride{Name: v, Kind: a.Extra})
 			} else {
 				e := &r.Exits[i]
 				if e.Kind == a.Extra {
 					return errors.New("Этот выход уже в списке")
 				}
 				e.Kind = a.Extra
+				s.upsertExitOverride(r.Map, ExitOverride{Name: e.Name, Kind: a.Extra, Note: e.Note})
 				for j := range s.Players {
 					q := &s.Players[j]
 					q.Exits = toggle(q.Exits, e.Name, false)
@@ -240,6 +484,9 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 			}
 			e := &r.Exits[i]
 			if a.Kind == "confirm" {
+				if a.On && e.Closed {
+					return errors.New("Этот выход закрыт отрядом")
+				}
 				p.Exits = toggle(p.Exits, e.Name, a.On)
 			} else {
 				e.Closed = a.On
@@ -251,11 +498,70 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 				}
 			}
 		}
+	case "remove_exit_override":
+		mapID := r.Map
+		if a.Extra != "" {
+			mapID = a.Extra
+		}
+		if !s.removeExitOverride(mapID, v) {
+			return errors.New("Правка выхода не найдена")
+		}
+		if mapID == r.Map {
+			if loc := c.location(r.Map); loc != nil {
+				r.Exits = s.buildMapExits(loc)
+			}
+		}
+	case "confirm_preset":
+		mode := strings.ToLower(v)
+		switch {
+		case mode == "clear":
+			p.Exits = nil
+		case mode == "all_normal":
+			for _, e := range r.Exits {
+				if e.Kind == "normal" && !e.Closed {
+					p.Exits = toggle(p.Exits, e.Name, a.On)
+				}
+			}
+		case len(a.Items) > 0:
+			for _, raw := range a.Items {
+				name := clean(raw)
+				idx := slices.IndexFunc(r.Exits, func(e Exit) bool { return norm(e.Name) == norm(name) })
+				if idx < 0 {
+					continue
+				}
+				e := r.Exits[idx]
+				if a.On && e.Closed {
+					continue
+				}
+				p.Exits = toggle(p.Exits, e.Name, a.On)
+			}
+		default:
+			return errors.New("Укажи список выходов или пресет all_normal/clear")
+		}
 	case "pin":
-		if !valid(v, 64) || len(r.Pins) >= 60 || a.X < 0 || a.X > 100 || a.Y < 0 || a.Y > 100 {
+		if !valid(v, 64) || len(r.Pins) >= 60 || !validCoord(a.X) || !validCoord(a.Y) {
 			return errors.New("Проверь точку, название и лимит в 60 меток")
 		}
-		r.Pins = append(r.Pins, Pin{ID: token(8), Owner: id, Label: v, X: a.X, Y: a.Y})
+		kind := strings.ToLower(clean(a.Extra))
+		switch kind {
+		case "", "rally", "enemy", "loot", "quest", "note":
+		default:
+			kind = "note"
+		}
+		floor := ""
+		if len(a.Items) > 0 {
+			floor = clean(a.Items[0])
+		}
+		r.Pins = append(r.Pins, Pin{
+			ID:        token(8),
+			Owner:     id,
+			Label:     v,
+			Kind:      kind,
+			Floor:     floor,
+			CreatedAt: time.Now().Unix(),
+			X:         a.X,
+			Y:         a.Y,
+		})
 	case "unpin":
 		i := slices.IndexFunc(r.Pins, func(pt Pin) bool { return pt.ID == v })
 		if i < 0 {
@@ -269,6 +575,32 @@ func (s *State) apply(c Catalog, id string, admin bool, a Action) error {
 		return errors.New("Неизвестное действие")
 	}
 	return nil
+}
+
+func addOrMergeNeed(p *Player, incoming Need) {
+	i := slices.IndexFunc(p.Needs, func(n Need) bool {
+		if incoming.ItemID != "" && n.ItemID != "" && n.ItemID == incoming.ItemID {
+			return true
+		}
+		return norm(n.Item) == norm(incoming.Item)
+	})
+	if i >= 0 {
+		n := &p.Needs[i]
+		if incoming.FIR {
+			n.FIR = true
+		}
+		if incoming.ItemID != "" && n.ItemID == "" {
+			n.ItemID = incoming.ItemID
+		}
+		if incoming.Count > n.Count {
+			n.Count = min(99, incoming.Count)
+		}
+		return
+	}
+	if len(p.Needs) >= 40 {
+		return
+	}
+	p.Needs = append(p.Needs, incoming)
 }
 
 func verdict(e Exit, group, active bool, live []Player) (string, string) {
@@ -297,6 +629,9 @@ func verdict(e Exit, group, active bool, live []Player) (string, string) {
 		return "check", "Не подтвердили: " + strings.Join(check, ", ")
 	}
 	if e.Kind == "car" {
+		if len(live) > 4 {
+			return "check", fmt.Sprintf("В машину влезут только 4 из %d", len(live))
+		}
 		return "yes", "Сверили все. Проверьте свободные места и оплату"
 	}
 	return "yes", "Все оставшиеся подтвердили условия в игре"
@@ -304,6 +639,7 @@ func verdict(e Exit, group, active bool, live []Player) (string, string) {
 
 // Derive a common exit and a backup, preferring a different failure mode.
 func (s *State) brief(c Catalog) {
+	s.Plan = nil
 	var live []Player
 	for _, p := range s.Players {
 		if p.Joined && p.Status == "alive" {
@@ -312,6 +648,7 @@ func (s *State) brief(c Catalog) {
 	}
 	r := &s.Raid
 	r.Exits = slices.Clone(r.Exits)
+	r.RecommendedMap = ""
 	var good []Exit
 	for i := range r.Exits {
 		e := &r.Exits[i]
@@ -348,7 +685,7 @@ func (s *State) brief(c Catalog) {
 			}
 		}
 	} else {
-		best, people, goals := "", 0, 0
+		bestID, best, people, goals := "", "", 0, 0
 		for _, loc := range c.Maps {
 			n, t := 0, 0
 			for _, p := range live {
@@ -363,10 +700,11 @@ func (s *State) brief(c Catalog) {
 				}
 			}
 			if n > people || n == people && (t > goals || t == goals && loc.ID == r.Map) {
-				best, people, goals = loc.Name, n, t
+				bestID, best, people, goals = loc.ID, loc.Name, n, t
 			}
 		}
 		if goals > 0 {
+			r.RecommendedMap = bestID
 			add(fmt.Sprintf("Лучшее пересечение: %s · игроков с целями %d/%d · заданий %d", best, people, len(live), goals))
 		} else {
 			add("После спавна сверьте выходы и договоритесь о точке сбора.")

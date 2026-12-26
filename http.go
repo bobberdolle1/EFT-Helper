@@ -1,14 +1,25 @@
 package main
 
 import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +40,12 @@ func (s *server) Search(query string) []Hit {
 			return "gasanalyzer"
 		case "флешка", "флэшка", "flashdrive", "secureflashdrive":
 			return "flashdrive"
+		case "ледекс", "ледх", "ledx":
+			return "ledx"
+		case "морфий", "morphine":
+			return "morphine"
+		case "карбюратор", "sparkplug", "свеча", "свечазажигания":
+			return "sparkplug"
 		}
 		return norm(name)
 	}
@@ -43,6 +60,9 @@ func (s *server) Search(query string) []Hit {
 			text := fmt.Sprintf("Нужно ещё %d · в рейде отмечено %d", n.Count, n.Found)
 			if n.FIR {
 				text += " · проверь FIR перед сдачей"
+			}
+			if p.ModifierFlags.FIRPouch {
+				text += " · подсумок FIR"
 			}
 			result = append(result, Hit{Title: n.Item + " → " + p.Name, Text: text})
 		}
@@ -84,15 +104,173 @@ func sessionOf(r *http.Request) string {
 	}
 	return c.Value
 }
+
+func isTrustedProxyAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
+func isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return isTrustedProxyAddr(r.RemoteAddr) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
 func cookie(w http.ResponseWriter, r *http.Request, value string) {
 	age := int(sessionLifetime.Seconds())
 	if value == "" {
 		age = -1
 	}
-	http.SetCookie(w, &http.Cookie{Name: "shtab", Value: value, Path: "/", MaxAge: age, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "shtab",
+		Value:    value,
+		Path:     "/",
+		MaxAge:   age,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPS(r),
+	})
 }
+
+func clientIP(r *http.Request) string {
+	if isTrustedProxyAddr(r.RemoteAddr) {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			return cf
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			if first = strings.TrimSpace(first); first != "" {
+				return first
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// ipLimiter provides a tiny stdlib fixed-window rate limiter per IP.
+type ipLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	entries map[string]rateEntry
+}
+type rateEntry struct {
+	count int
+	until time.Time
+}
+
+func newIPLimiter(limit int, window time.Duration) *ipLimiter {
+	return &ipLimiter{limit: limit, window: window, entries: map[string]rateEntry{}}
+}
+
+func (l *ipLimiter) allow(ip string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entries) > 2048 {
+		for k, e := range l.entries {
+			if now.After(e.until) {
+				delete(l.entries, k)
+			}
+		}
+	}
+	e := l.entries[ip]
+	if now.After(e.until) {
+		l.entries[ip] = rateEntry{count: 1, until: now.Add(l.window)}
+		return true
+	}
+	if e.count >= l.limit {
+		return false
+	}
+	e.count++
+	l.entries[ip] = e
+	return true
+}
+
+// verifyTelegramInitData validates Telegram WebApp initData per official spec:
+// secret_key = HMAC_SHA256("WebAppData", bot_token)
+// hash = hex(HMAC_SHA256(secret_key, data_check_string))
+func verifyTelegramInitData(initData, botToken string, now time.Time) (uid int64, name string, err error) {
+	if botToken == "" {
+		return 0, "", errors.New("Telegram Mini App авторизация недоступна: не задан BOT_TOKEN")
+	}
+	vals, err := url.ParseQuery(initData)
+	if err != nil {
+		return 0, "", errors.New("Некорректные данные Telegram")
+	}
+	gotHash := strings.ToLower(strings.TrimSpace(vals.Get("hash")))
+	if len(gotHash) != 64 {
+		return 0, "", errors.New("Отсутствует подпись Telegram")
+	}
+	authUnix, err := strconv.ParseInt(vals.Get("auth_date"), 10, 64)
+	if err != nil || authUnix <= 0 {
+		return 0, "", errors.New("Некорректная дата авторизации Telegram")
+	}
+	authTime := time.Unix(authUnix, 0)
+	if now.Sub(authTime) > 24*time.Hour || authTime.After(now.Add(5*time.Minute)) {
+		return 0, "", errors.New("Сессия Telegram Mini App устарела. Открой портал заново.")
+	}
+	keys := make([]string, 0, len(vals))
+	for k := range vals {
+		if k == "hash" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	lines := make([]string, 0, len(keys))
+	for _, k := range keys {
+		lines = append(lines, k+"="+vals.Get(k))
+	}
+	dataCheckString := strings.Join(lines, "\n")
+
+	secretMAC := hmac.New(sha256.New, []byte("WebAppData"))
+	secretMAC.Write([]byte(botToken))
+	secretKey := secretMAC.Sum(nil)
+
+	checkMAC := hmac.New(sha256.New, secretKey)
+	checkMAC.Write([]byte(dataCheckString))
+	wantHash := hex.EncodeToString(checkMAC.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) != 1 {
+		return 0, "", errors.New("Подпись Telegram не прошла проверку")
+	}
+	userJSON := vals.Get("user")
+	if userJSON == "" {
+		return 0, "", errors.New("Нет данных пользователя Telegram")
+	}
+	var u struct {
+		ID        int64  `json:"id"`
+		FirstName string `json:"first_name"`
+		Username  string `json:"username"`
+		IsBot     bool   `json:"is_bot"`
+	}
+	if err := json.Unmarshal([]byte(userJSON), &u); err != nil || u.ID <= 0 || u.IsBot {
+		return 0, "", errors.New("Некорректный пользователь Telegram")
+	}
+	name = clean(u.FirstName)
+	if name == "" {
+		name = clean(u.Username)
+	}
+	return u.ID, name, nil
+}
+
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
+	loginLimiter := newIPLimiter(12, time.Minute)
+	radioLimiter := newIPLimiter(180, time.Minute)
+
 	root, _ := fs.Sub(web, "web")
 	static := http.FileServerFS(root)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -100,13 +278,40 @@ func (s *server) handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if strings.HasSuffix(r.URL.Path, ".webp") {
+		if strings.HasSuffix(r.URL.Path, ".webp") || strings.HasSuffix(r.URL.Path, ".svg") {
 			w.Header().Set("Cache-Control", "public, max-age=86400")
 		}
 		static.ServeHTTP(w, r)
 	})
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { respond(w, 200, map[string]bool{"ok": true}) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.db.PingContext(pingCtx); err != nil {
+			respond(w, 503, map[string]any{"ok": false, "error": "db unavailable"})
+			return
+		}
+		respond(w, 200, map[string]bool{"ok": true})
+	})
+
+	// Public session check — ALWAYS returns 200 so login page has ZERO 401 console errors!
+	mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) {
+		resp := map[string]any{
+			"authenticated":   false,
+			"botUsername":     s.BotUsername(),
+			"telegramMiniApp": s.botToken != "",
+		}
+		if id := s.who(sessionOf(r)); id != "" {
+			resp["authenticated"] = true
+			resp["state"] = s.View(id)
+		}
+		respond(w, 200, resp)
+	})
+
 	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
+		if !loginLimiter.allow(clientIP(r)) {
+			fail(w, 429, "Слишком много попыток входа. Подожди минуту.")
+			return
+		}
 		var creds struct{ Code, Name string }
 		if !decode(r, &creds) || !valid(creds.Code, 48) {
 			fail(w, 400, errCode.Error())
@@ -121,6 +326,68 @@ func (s *server) handler() http.Handler {
 		cookie(w, r, secret)
 		respond(w, 200, s.View(id))
 	})
+
+	mux.HandleFunc("POST /api/auth/telegram", func(w http.ResponseWriter, r *http.Request) {
+		if !loginLimiter.allow(clientIP(r)) {
+			fail(w, 429, "Слишком много попыток входа. Подожди минуту.")
+			return
+		}
+		var req struct {
+			InitData string `json:"initData"`
+		}
+		if !decode(r, &req) || strings.TrimSpace(req.InitData) == "" {
+			fail(w, 400, "Нужны данные Telegram Mini App")
+			return
+		}
+		uid, name, err := verifyTelegramInitData(req.InitData, s.botToken, time.Now())
+		if err != nil {
+			fail(w, 401, err.Error())
+			return
+		}
+		secret := token(32)
+		id, err := s.CreateSessionForTelegram(uid, name, secret)
+		if err != nil {
+			if errors.Is(err, errAccess) {
+				fail(w, 403, "Твой Telegram ещё не в отряде. Попроси приглашение у командира.")
+				return
+			}
+			fail(w, 500, err.Error())
+			return
+		}
+		cookie(w, r, secret)
+		respond(w, 200, s.View(id))
+	})
+
+	// Per-player Bearer radio token ingestion (for eft-radio.exe — works for ALL squadmates!)
+	mux.HandleFunc("POST /api/radio/event", func(w http.ResponseWriter, r *http.Request) {
+		if !radioLimiter.allow(clientIP(r)) {
+			fail(w, 429, "Слишком много событий радиостанции")
+			return
+		}
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		const prefix = "Bearer "
+		if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+			fail(w, 401, "Требуется Bearer-токен радиостанции")
+			return
+		}
+		id := s.whoRadio(auth[len(prefix):])
+		if id == "" {
+			fail(w, 401, "Недействительный токен радиостанции")
+			return
+		}
+		var ev RadioEvent
+		if !decode(r, &ev) || strings.TrimSpace(ev.Type) == "" {
+			fail(w, 400, "Некорректное событие радиостанции")
+			return
+		}
+		resp, err := s.IngestRadioEvent(id, ev)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		respond(w, 200, resp)
+	})
+
 	authed := func(pattern string, handler func(http.ResponseWriter, *http.Request, string)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			id := s.who(sessionOf(r))
@@ -131,6 +398,19 @@ func (s *server) handler() http.Handler {
 			handler(w, r, id)
 		})
 	}
+	adminOnly := func(pattern string, handler func(http.ResponseWriter, *http.Request, string)) {
+		authed(pattern, func(w http.ResponseWriter, r *http.Request, id string) {
+			s.mu.RLock()
+			ok := s.owners[id]
+			s.mu.RUnlock()
+			if !ok {
+				fail(w, 403, errAccess.Error())
+				return
+			}
+			handler(w, r, id)
+		})
+	}
+
 	authed("POST /api/logout", func(w http.ResponseWriter, r *http.Request, id string) {
 		if _, err := s.db.Exec("DELETE FROM sessions WHERE hash=?", digest(sessionOf(r))); err != nil {
 			fail(w, 500, errStorage.Error())
@@ -142,6 +422,17 @@ func (s *server) handler() http.Handler {
 	})
 	authed("GET /api/state", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.View(id)) })
 	authed("GET /api/catalog", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.Catalog()) })
+	authed("GET /api/status", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.Status(r.Context())) })
+	authed("GET /api/cultist", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.CultistInfo()) })
+	authed("GET /api/modifiers", func(w http.ResponseWriter, r *http.Request, id string) {
+		mods := season2Modifiers
+		if p, ok := any(s.idx).(ModifiersProvider); ok {
+			if live := p.SeasonModifiers(); len(live) > 0 {
+				mods = live
+			}
+		}
+		respond(w, 200, map[string]any{"season": "Season 2: UNTAR Control", "modifiers": mods})
+	})
 	authed("GET /api/search", func(w http.ResponseWriter, r *http.Request, id string) {
 		q := clean(r.URL.Query().Get("q"))
 		if !valid(q, 120) {
@@ -167,16 +458,168 @@ func (s *server) handler() http.Handler {
 		}
 		respond(w, 200, state)
 	})
-	for path, mint := range map[string]func(string) (string, error){"invite": s.Invite, "pair": s.Pair} {
-		authed("POST /api/"+path, func(w http.ResponseWriter, r *http.Request, id string) {
-			code, err := mint(id)
-			if err != nil {
-				fail(w, 403, err.Error())
-				return
+	authed("POST /api/actions", func(w http.ResponseWriter, r *http.Request, id string) {
+		var req struct {
+			Actions []Action `json:"actions"`
+		}
+		if !decode(r, &req) || len(req.Actions) == 0 {
+			fail(w, 400, "Нужен непустой массив actions")
+			return
+		}
+		state, err := s.DoBatch(id, req.Actions)
+		if err != nil {
+			fail(w, 409, err.Error())
+			return
+		}
+		respond(w, 200, state)
+	})
+
+	authed("POST /api/invite", func(w http.ResponseWriter, r *http.Request, id string) {
+		var req struct {
+			Multi bool `json:"multi"`
+		}
+		// Allow empty body "{}" or optional {"multi":true}.
+		_ = decode(r, &req)
+		code, exp, err := s.mintCode(id, true, req.Multi)
+		if err != nil {
+			status := 403
+			if !errors.Is(err, errAccess) {
+				status = 500
 			}
-			respond(w, 200, map[string]string{"code": code})
+			fail(w, status, err.Error())
+			return
+		}
+		respond(w, 200, map[string]any{"code": code, "multi": req.Multi, "expiresAt": exp.Unix()})
+	})
+	adminOnly("DELETE /api/invite", func(w http.ResponseWriter, r *http.Request, id string) {
+		revoked, err := s.RevokeInvites(id)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		respond(w, 200, map[string]any{"ok": true, "revoked": revoked})
+	})
+	authed("POST /api/pair", func(w http.ResponseWriter, r *http.Request, id string) {
+		code, err := s.Pair(id)
+		if err != nil {
+			status := 403
+			if !errors.Is(err, errAccess) {
+				status = 500
+			}
+			fail(w, status, err.Error())
+			return
+		}
+		respond(w, 200, map[string]string{"code": code})
+	})
+
+	authed("POST /api/radio/token", func(w http.ResponseWriter, r *http.Request, id string) {
+		tok, err := s.MintRadioToken(id)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		respond(w, 200, map[string]string{
+			"token":     tok,
+			"portalUrl": portalLink(s.portalURL, s.dir),
 		})
-	}
+	})
+	authed("DELETE /api/radio/token", func(w http.ResponseWriter, r *http.Request, id string) {
+		if err := s.RevokeRadioToken(id); err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		respond(w, 200, map[string]bool{"ok": true})
+	})
+
+	authed("POST /api/sync/tarkovtracker", func(w http.ResponseWriter, r *http.Request, id string) {
+		var req struct {
+			Token      string `json:"token"`
+			Sync       bool   `json:"sync"`
+			Disconnect bool   `json:"disconnect"`
+		}
+		if !decode(r, &req) {
+			fail(w, 400, "Некорректный запрос TarkovTracker")
+			return
+		}
+		// Default to syncing when saving a token or invoking sync without disconnect.
+		doSync := req.Sync || (!req.Disconnect && req.Token == "")
+		linked, tasks, done, st, err := s.SyncTarkovTracker(r.Context(), id, req.Token, doSync, req.Disconnect)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		respond(w, 200, map[string]any{
+			"ok":          true,
+			"linked":      linked,
+			"syncedTasks": tasks,
+			"syncedDone":  done,
+			"state":       st,
+		})
+	})
+
+	adminOnly("POST /api/admin/refresh", func(w http.ResponseWriter, r *http.Request, id string) {
+		jobCtx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+		defer cancel()
+		var err error
+		if refresher, ok := any(s.idx).(CatalogRefresher); ok {
+			err = refresher.ForceRefresh(jobCtx)
+		} else {
+			err = s.idx.Refresh(jobCtx)
+		}
+		s.loadTasks()
+		if err != nil {
+			fail(w, 502, "Не удалось обновить справочник: "+err.Error())
+			return
+		}
+		respond(w, 200, map[string]any{
+			"ok":     true,
+			"season": s.idx.Notice(),
+			"guides": len(s.Catalog().Guides),
+		})
+	})
+	adminOnly("POST /api/admin/wipe", func(w http.ResponseWriter, r *http.Request, id string) {
+		var req struct {
+			Confirm bool `json:"confirm"`
+		}
+		if !decode(r, &req) || !req.Confirm {
+			fail(w, 400, "Подтверди сброс сезона флагом confirm: true")
+			return
+		}
+		st, err := s.WipeSeason(id)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		respond(w, 200, st)
+	})
+	adminOnly("POST /api/admin/kick", func(w http.ResponseWriter, r *http.Request, id string) {
+		var req struct {
+			PlayerID string `json:"playerId"`
+		}
+		if !decode(r, &req) || req.PlayerID == "" {
+			fail(w, 400, "Укажи playerId")
+			return
+		}
+		st, err := s.KickPlayer(id, req.PlayerID)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		respond(w, 200, st)
+	})
+	adminOnly("POST /api/admin/revoke-sessions", func(w http.ResponseWriter, r *http.Request, id string) {
+		var req struct {
+			PlayerID string `json:"playerId"`
+		}
+		_ = decode(r, &req)
+		n, err := s.RevokeSessions(id, req.PlayerID)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		respond(w, 200, map[string]any{"ok": true, "revoked": n})
+	})
+
 	authed("POST /api/ask", func(w http.ResponseWriter, r *http.Request, id string) {
 		var req struct{ Query string }
 		if !decode(r, &req) {
@@ -185,12 +628,22 @@ func (s *server) handler() http.Handler {
 		}
 		answer, err := s.Ask(r.Context(), id, req.Query)
 		if err != nil {
-			fail(w, 503, err.Error())
+			code := 503
+			switch {
+			case errors.Is(err, errAccess):
+				code = 403
+			case errors.Is(err, errAskInvalid):
+				code = 400
+			case errors.Is(err, errAskRateLimit):
+				code = 429
+			}
+			fail(w, code, err.Error())
 			return
 		}
 		respond(w, 200, map[string]string{"answer": answer})
 	})
 	authed("GET /api/changes", s.changes)
+
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
@@ -202,7 +655,17 @@ func (s *server) handler() http.Handler {
 				fail(w, 415, "Ожидается JSON")
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 8192)
+			limit := int64(8192)
+			if r.URL.Path == "/api/actions" || r.URL.Path == "/api/auth/telegram" {
+				limit = 32768
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		// Radio event endpoint uses Bearer token auth (no cookies), so exempt it from
+		// browser CrossOriginProtection only when no session cookie is present.
+		if r.URL.Path == "/api/radio/event" && sessionOf(r) == "" {
+			mux.ServeHTTP(w, r)
+			return
 		}
 		protected.ServeHTTP(w, r)
 	})

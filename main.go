@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -22,6 +25,12 @@ func env(key, def string) string {
 	}
 	return def
 }
+
+// portalLink resolves the portal URL:
+//  1. If a `public-url` file exists in dir (written by eft-share) and contains a
+//     valid http(s) URL without embedded credentials, return it.
+//  2. Otherwise return fallback (PORTAL_URL, supporting named Cloudflare tunnels,
+//     Tailscale Serve/Funnel, custom HTTPS domains, and LAN URLs).
 func portalLink(fallback, dir string) string {
 	data, err := os.ReadFile(filepath.Join(dir, "public-url"))
 	if err != nil {
@@ -29,27 +38,65 @@ func portalLink(fallback, dir string) string {
 	}
 	link := strings.TrimSpace(string(data))
 	u, err := url.Parse(link)
-	if err != nil || u.Scheme != "https" || !strings.HasSuffix(u.Host, ".trycloudflare.com") || u.User != nil {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
 		return fallback
 	}
-	return link
+	return strings.TrimRight(link, "/")
 }
+
+// discoverBotUsername queries Telegram getMe once at startup if BOT_USERNAME is
+// not explicitly configured, so frontend & invite links never rely on a hardcoded handle.
+func discoverBotUsername(ctx context.Context, s *server, token, baseURL string) {
+	if token == "" || os.Getenv("BOT_USERNAME") != "" {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	endpoint := strings.TrimRight(baseURL, "/") + "/bot" + token + "/getMe"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return
+	}
+	client := &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer res.Body.Close()
+	var reply struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Username string `json:"username"`
+		} `json:"result"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&reply) == nil && reply.OK && reply.Result.Username != "" {
+		s.SetBotUsername(reply.Result.Username)
+		log.Printf("Telegram: bot username detected as @%s", reply.Result.Username)
+	}
+}
+
 func (s *server) background(ctx context.Context) {
 	for {
 		if err := s.maintain(); err != nil {
 			log.Printf("backup: %v", err)
 		}
+		before := s.idx.current.Load()
 		job, cancel := context.WithTimeout(ctx, 6*time.Minute)
 		err := s.idx.Refresh(job)
 		cancel()
-		next := 4 * time.Hour
+		next := 2 * time.Hour
 		if err != nil {
 			log.Printf("catalog: %v", err)
 			next = 30 * time.Minute
 		} else {
 			log.Printf("catalog: %s", s.idx.Notice())
 		}
-		s.loadTasks()
+		if s.idx.current.Load() != before {
+			s.loadTasks()
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -57,6 +104,7 @@ func (s *server) background(ctx context.Context) {
 		}
 	}
 }
+
 func run(ctx context.Context) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -67,51 +115,110 @@ func run(ctx context.Context) error {
 		switch os.Args[1] {
 		case "relay":
 			return relay(dir, "bridge")
-		case "mcp", "first-login":
+		case "relay-event", "relay-events", "mcp", "first-login":
 			return relay(dir, os.Args[1])
 		case "bridge":
 			if len(os.Args) != 3 || strings.HasPrefix(os.Args[2], "-") {
 				return errors.New("bridge requires an SSH host")
 			}
 			return bridge(ctx, os.Args[2])
+		case "radio":
+			if radioSubcommandHook != nil {
+				return radioSubcommandHook(ctx, os.Args[2:])
+			}
+			return errors.New("radio companion not compiled in this build")
 		default:
-			return errors.New("usage: eft-shtab [bridge user@host | mcp | relay | first-login]")
+			return errors.New("usage: eft-shtab [bridge user@host | radio [flags] | mcp | relay | relay-event | relay-events | first-login]")
 		}
 	}
 	admins := map[int64]bool{}
+	var adminOrder []int64
 	for _, v := range strings.Split(os.Getenv("ADMIN_IDS"), ",") {
 		uid, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 		if err != nil || uid <= 0 {
 			return errors.New("set ADMIN_IDS to Telegram numeric user IDs")
 		}
-		admins[uid] = true
+		if !admins[uid] {
+			admins[uid] = true
+			adminOrder = append(adminOrder, uid)
+		}
 	}
 	s, err := openServer(dir, admins)
 	if err != nil {
 		return err
 	}
 	defer s.db.Close()
-	for uid := range admins {
-		if _, ok := s.Telegram(uid, "Командир"); !ok {
+	for i, uid := range adminOrder {
+		name := "Командир"
+		if i > 0 {
+			name = fmt.Sprintf("Командир %d", i+1)
+		}
+		if _, ok := s.Telegram(uid, name); !ok {
 			return errors.New("could not initialise administrator")
 		}
 	}
-	if err = s.control(ctx); err != nil {
+
+	var wg sync.WaitGroup
+	if err = s.control(ctx, &wg); err != nil {
 		return fmt.Errorf("private channel: %w", err)
 	}
 	if token := os.Getenv("BOT_TOKEN"); token != "" {
-		go runTelegram(ctx, s, token, env("TELEGRAM_BASE_URL", "https://api.telegram.org"), env("PORTAL_URL", "http://localhost:8765"), dir)
+		baseURL := env("TELEGRAM_BASE_URL", "https://api.telegram.org")
+		portal := env("PORTAL_URL", "http://localhost:8765")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			discoverBotUsername(ctx, s, token, baseURL)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runTelegram(ctx, s, token, baseURL, portal, dir)
+		}()
 	}
-	go s.background(ctx)
-	webServer := &http.Server{Addr: env("EFT_LISTEN", "127.0.0.1:8765"), Handler: s.handler(), ReadHeaderTimeout: 6 * time.Second, ReadTimeout: 12 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 80 * time.Second, MaxHeaderBytes: 32768}
-	go func() { <-ctx.Done(); webServer.Close() }()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.background(ctx)
+	}()
+
+	webServer := &http.Server{
+		Addr:              env("EFT_LISTEN", "127.0.0.1:8765"),
+		Handler:           s.handler(),
+		ReadHeaderTimeout: 6 * time.Second,
+		ReadTimeout:       12 * time.Second,
+		WriteTimeout:      75 * time.Second,
+		IdleTimeout:       80 * time.Second,
+		MaxHeaderBytes:    32768,
+	}
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := webServer.Shutdown(shutCtx); err != nil {
+			webServer.Close()
+		}
+	}()
+
 	log.Printf("EFT Helper listening on %s", webServer.Addr)
 	err = webServer.ListenAndServe()
+	<-shutdownDone
+	// Wait for background/telegram/control goroutines before defer s.db.Close() runs.
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		log.Print("shutdown: timed out waiting for background workers")
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
 }
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
