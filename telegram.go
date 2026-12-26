@@ -364,6 +364,7 @@ func (b *tgBot) menu(ctx context.Context) {
 	privateCommands := []tgParams{
 		{"command": "raid", "description": "Карточка рейда и состав"},
 		{"command": "web", "description": "Штаб: Mini App / 1-клик вход"},
+		{"command": "arsenal", "description": "Подобрать комплект и список покупок под бюджет"},
 		{"command": "quest", "description": "Задания + 1-клик лут/ключи"},
 		{"command": "keys", "description": "Моя ключница (добавить/убрать)"},
 		{"command": "loot", "description": "Кому какой лут нужен"},

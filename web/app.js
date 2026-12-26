@@ -1,4 +1,5 @@
 import {createAtlas} from './map.js';
+import {createArsenal} from './arsenal.js';
 
 const $ = id => document.getElementById(id);
 const modal = $('modal');
@@ -8,7 +9,9 @@ const statuses = {alive: 'Жив', dead: 'Погиб', out: 'Вышел', run: '
 const exitKinds = {normal: 'Обычный', car: 'Машина', un: 'ООН / UNTAR', solo: 'Соло'};
 const pinKinds = {rally: 'Сбор', enemy: 'Контакт / ЧВК', loot: 'Лут / Квест', quest: 'Задача', note: 'Заметка'};
 const guideKinds = {quest: 'Задания', build: 'Сборки', ammo: 'Патроны', tip: 'Советы', hideout: 'Убежище', map: 'Карты'};
-const pages = ['raid', 'personal', 'reference', 'assistant'];
+const pages = ['raid', 'personal', 'arsenal', 'reference', 'assistant'];
+const arsenalRoute = () => /^#arsenal(?:\?|$)/.test(location.hash);
+let arsenal;
 
 let state, me, raid, catalog, guides, maps, pendingSync, pollTimer, toastTimer, statusTimer;
 let page = 'raid', panel = 'plan', changing = false;
@@ -486,6 +489,7 @@ async function start(next) {
   indexCatalog();
   initFilters();
   $('app').hidden = false;
+  if (arsenalRoute()) page = 'arsenal';
   apply(next);
   connect();
   refreshBsgStatus();
@@ -503,14 +507,15 @@ async function boot() {
     // Telegram provides signed initData in the fragment, even without the SDK.
     // Remove credentials before any request, including when a session exists.
     const url = new URL(location.href);
-    const hash = new URLSearchParams(url.hash.slice(1));
+    const prefix = arsenalRoute() ? 'arsenal?' : '';
+    const hash = new URLSearchParams(url.hash.slice(1 + prefix.length));
     const tgInit = window.Telegram?.WebApp?.initData || hash.get('tgWebAppData');
     const magicCode = (hash.get('code') || url.searchParams.get('code'))?.trim();
     if (magicCode || tgInit) {
       url.searchParams.delete('code');
       hash.delete('code');
       hash.delete('tgWebAppData');
-      url.hash = hash.toString();
+      url.hash = prefix + hash.toString();
       history.replaceState(null, '', url);
     }
     const info = await api('me');
@@ -589,18 +594,28 @@ $('auth').onsubmit = async e => {
 };
 
 // ================= NAVIGATION & CTRL+K QUICK SEARCH =================
-function navigate(next) {
+function navigate(next, route) {
+  if (next !== 'arsenal' && arsenalRoute()) history.replaceState(null, '', location.pathname + location.search);
   page = next;
-  render();
+  render(route);
   window.scrollTo(0, 0);
 }
-function render() {
+window.addEventListener('hashchange', () => {
+  if (state && arsenalRoute()) navigate('arsenal', location.hash);
+});
+function render(route) {
   if (!state) return;
   updateAiChrome();
   for (const name of pages) $(name).hidden = page !== name;
   document.querySelectorAll('[data-page]').forEach(b => b.setAttribute('aria-current', b.dataset.page === page ? 'page' : 'false'));
   if (page === 'raid') renderRaid();
   if (page === 'personal') renderPersonal();
+  if (page === 'arsenal') {
+    arsenal ??= createArsenal($('arsenal'), state.me, {
+      api, el, icon, button, tool, options, label, badge, row, small, text, external, notify, show, copyCode,
+    });
+    arsenal.open(maps, raid.map, state.seasonId, route);
+  }
   if (page === 'reference') renderGuides();
   if (page === 'assistant') {
     $('ask').hidden = !state.ai;
@@ -1613,6 +1628,10 @@ function personalQuestRow(g, isDone) {
 // ================= QUESTS, BUNDLES & REFERENCE =================
 function guideActions(g) {
   const actions = row(external(g.url));
+  if (g.kind === 'build') actions.append(button('Сборки в Арсенале', 'weapon', () => {
+    modal.close();
+    navigate('arsenal', '#arsenal?view=guns');
+  }));
   if (g.kind === 'quest') {
     const value = g.id, active = me.tasks?.includes(value), done = me.done?.includes(value);
     const hasBundle = (g.needs?.length || 0) > 0 || (g.keys?.length || 0) > 0;
@@ -1702,6 +1721,10 @@ function renderGuides() {
   }
   const container = $('guides');
   container.replaceChildren(heading('ГАЙДЫ И ЗАДАНИЯ', 'book', badge(rows.length, 'brass')));
+  if (kindFilter.value === 'build') {
+    container.append(button('Арсенал · Сборки по уровню торговцев и ценам', 'weapon',
+      () => navigate('arsenal', '#arsenal?view=guns'), 'primary'));
+  }
   if (!rows.length) container.append(text('По выбранному фильтру записей нет.', 'muted'));
   let offset = 0;
   function more() {

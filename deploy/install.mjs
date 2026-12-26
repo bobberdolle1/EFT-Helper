@@ -110,7 +110,7 @@ const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: 'inherit'
 
 if (!skipBuild) {
   console.log('==> [1/6] Checking scripts, running go test -race ./... and go vet ./...');
-  for (const script of ['web/app.js', 'web/map.js', 'web/atlas-data.js', 'deploy/install.mjs', 'deploy/edge.mjs']) {
+  for (const script of ['web/app.js', 'web/arsenal.js', 'web/map.js', 'web/atlas-data.js', 'deploy/install.mjs', 'deploy/edge.mjs']) {
     run(process.execPath, ['--check', script]);
   }
   run('go', ['test', '-race', './...']);

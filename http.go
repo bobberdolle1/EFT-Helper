@@ -587,6 +587,20 @@ func (s *server) handler() http.Handler {
 	authed("GET /api/catalog", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.Catalog()) })
 	authed("GET /api/status", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.Status(r.Context())) })
 	authed("GET /api/cultist", func(w http.ResponseWriter, r *http.Request, id string) { respond(w, 200, s.CultistInfo()) })
+	authed("GET /api/arsenal/image/{preset}", s.armImage)
+	authed("POST /api/arsenal", func(w http.ResponseWriter, r *http.Request, id string) {
+		f := armFilter{Level: 2, Budget: 250000}
+		if !decode(r, &f) || f.Level < 1 {
+			fail(w, 400, "Проверь параметры подбора")
+			return
+		}
+		result, err := s.arsenal(id, f)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		respond(w, 200, result)
+	})
 	authed("GET /api/modifiers", func(w http.ResponseWriter, r *http.Request, id string) {
 		respond(w, 200, map[string]any{"season": "Season 2: UNTAR Control", "modifiers": s.idx.SeasonModifiers()})
 	})

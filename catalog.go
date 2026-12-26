@@ -49,6 +49,7 @@ type index struct {
 
 	refresh sync.Mutex
 	current atomic.Pointer[catalogSnapshot]
+	regular atomic.Pointer[armShelf]
 
 	// Conditional HTTP cache for pvp-season/season (guarded by refresh mutex).
 	seasonETag     string
@@ -127,26 +128,29 @@ type catalogMapExtract struct {
 }
 
 type catalogHeader struct {
-	Season      catalogSeason // zero value means regular, never a previous season
-	Fetched     time.Time
-	Count       int
-	MapIDs      map[string]string              `json:",omitempty"`
-	MapExtracts map[string][]catalogMapExtract `json:",omitempty"`
-	Modifiers   []Modifier                     `json:",omitempty"`
-	ItemsETag   string                         `json:",omitempty"`
-	ItemsMod    string                         `json:",omitempty"`
-	TasksETag   string                         `json:",omitempty"`
-	TasksMod    string                         `json:",omitempty"`
+	Season                  catalogSeason // zero value means regular, never a previous season
+	Fetched                 time.Time
+	Count                   int
+	MapIDs                  map[string]string              `json:",omitempty"`
+	MapExtracts             map[string][]catalogMapExtract `json:",omitempty"`
+	Modifiers               []Modifier                     `json:",omitempty"`
+	ItemsETag               string                         `json:",omitempty"`
+	ItemsMod                string                         `json:",omitempty"`
+	TasksETag               string                         `json:",omitempty"`
+	TasksMod                string                         `json:",omitempty"`
+	HasArmory, MarketClosed bool                           `json:",omitempty"`
 }
 
 type catalogSnapshot struct {
 	catalogHeader
 	rows  []catalogEntry
 	tasks map[string]*catalogEntry
+	gear  *armShelf
 }
 
 // Catalog() also asks for empty bundles. Don't scan all items and quests for each card.
 func (s *catalogSnapshot) indexTasks() {
+	s.gear = newArmShelf(s)
 	s.tasks = make(map[string]*catalogEntry, 512)
 	for n := range s.rows {
 		r := &s.rows[n]
@@ -173,6 +177,7 @@ type catalogEntry struct {
 	FleaScanned   int64       `json:",omitempty"`
 	BasePrice     int         `json:",omitempty"`
 	CultistOK     bool        `json:",omitempty"`
+	Equipment     *armItem    `json:",omitempty"`
 	Updated       int64       `json:",omitempty"`
 	Trader        string      `json:",omitempty"`
 	MinLevel      int         `json:",omitempty"`
@@ -303,7 +308,7 @@ func (i *index) refreshLocked(ctx context.Context, force bool) error {
 		liveMods = nil
 	}
 	// Both feeds change during a patch. A mode change bypasses this interval.
-	if !force && old.usable(now) && old.Season == season && now.Sub(old.Fetched) < 3*time.Hour {
+	if !force && old.usable(now) && old.HasArmory && old.Season == season && now.Sub(old.Fetched) < 3*time.Hour {
 		if len(liveMods) > 0 && !slices.EqualFunc(old.Modifiers, liveMods, sameModifierText) {
 			updated := *old
 			updated.Modifiers = liveMods
@@ -323,7 +328,7 @@ func (i *index) refreshLocked(ctx context.Context, force bool) error {
 
 	// Conditional ETag/Last-Modified check on items+tasks when refreshing an already-usable same-season snapshot.
 	var preItems, preTasks *http.Response
-	if !force && old.usable(now) && old.Season == season &&
+	if !force && old.usable(now) && old.HasArmory && old.Season == season &&
 		(old.ItemsETag != "" || old.ItemsMod != "") &&
 		(old.TasksETag != "" || old.TasksMod != "") {
 		itemsRes, itemsNotMod, err1 := i.conditionalGet(ctx, mode+"/items", old.ItemsETag, old.ItemsMod)

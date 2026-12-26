@@ -15,6 +15,8 @@ const tgHelp = `Штаб UNTAR v2.1 · /raid — карточка и кнопк�
 
 В личке: /web — вход в Штаб (Mini App / 1-клик ссылка). /radio — токен для eft-radio.exe. /me профиль, /name ник, /goal текст. /keys — ключница (+ключ, -ключ, «-» очистить). /quest название — задания и 1-клик лут/ключи. /mods — перки UNTAR (Сезон 2). /ask вопрос — помощник.
 
+Арсенал в личке: /arsenal — комплекты для карты рейда и список покупок. /arsenal 180000 2 — до 180 000 ₽ у торговцев до LL2.
+
 Справочник (работает и в группе): /search предмет — «Брать ли?», /status — серверы BSG и база, /cultist — Круг культистов (350k / 400k).
 
 Лут: /loot — кому что нужно. /need 2 fir Салева (0 убрать). /found 1 Салева — в руках. /after — итоги и 1-клик разбор. /settle 1 Салева — зачесть частично.
@@ -128,7 +130,7 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 	}
 	if !private {
 		switch cmd {
-		case "start", "web", "invite", "radio", "unbind", "wipe", "ask", "me", "name", "quest", "need", "found", "settle", "after", "keys", "goal", "mods", "squad":
+		case "start", "web", "invite", "radio", "unbind", "wipe", "ask", "me", "name", "quest", "need", "found", "settle", "after", "keys", "goal", "mods", "squad", "arsenal":
 			b.send(ctx, chat, tgText("Эта команда доступна только в личке с ботом. Не публикуй коды в группе."))
 			return
 		case "raid":
@@ -148,6 +150,8 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 		p = tgText("Группа отключена.")
 	case "web":
 		p = b.webPanel(id)
+	case "arsenal":
+		p = b.arsenalCommand(id, s, arg)
 	case "invite":
 		p = b.invitePanel(id, arg, s.Admin)
 	case "radio":

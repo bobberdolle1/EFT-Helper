@@ -154,6 +154,22 @@ func (b *tgBot) callback(ctx context.Context, id string, s State, cb tgCallback,
 		b.answer(ctx, cb.ID, "Это старая карточка. Открой /raid.")
 		return
 	}
+	// Read-only loadout filters belong to this message, not the current raid.
+	if strings.HasPrefix(cb.Data, "arm:") {
+		if !private {
+			b.answer(ctx, cb.ID, "Открой /arsenal в личке.")
+			return
+		}
+		c := b.h.Catalog()
+		q, ok := tgParseArsenal(cb.Data, c)
+		if !ok {
+			b.answer(ctx, cb.ID, "Кнопка устарела. Открой /arsenal заново.")
+			return
+		}
+		b.answer(ctx, cb.ID, "")
+		b.edit(ctx, chat, msg, b.arsenalPanel(id, s, c, q))
+		return
+	}
 	op, arg, rev := tgOperation(s, cb.Data)
 	if op == "" {
 		b.answer(ctx, cb.ID, "Данные обновились. Проверь и нажми ещё раз.")

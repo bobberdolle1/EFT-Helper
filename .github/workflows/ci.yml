@@ -22,6 +22,7 @@ jobs:
       - name: Check web and deployment scripts
         run: |
           node --check web/app.js
+          node --check web/arsenal.js
           node --check web/map.js
           node --check web/atlas-data.js
           node --check deploy/install.mjs

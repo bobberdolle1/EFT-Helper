@@ -291,10 +291,13 @@ func (s *server) Ask(ctx context.Context, id, query string) (string, error) {
 	if !dispatched {
 		a.charge(id)
 	}
-	text, unauthorized := gateway.complete(ctx, query, v.Season, mapName, hits)
-	if unauthorized {
+	text, err := gateway.complete(ctx, query, v.Season, mapName, hits)
+	if err == errGeminiKey {
 		a.fallback.Store(nil)
 		s.notify()
+	}
+	if err == errGeminiAccount && v.Admin {
+		return "", err
 	}
 	if text == "" || ctx.Err() != nil {
 		return "", errOffline

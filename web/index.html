@@ -8,6 +8,7 @@
   <title>ШТАБ // ПЛАН Б · EFT HELPER</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/arsenal.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -44,6 +45,9 @@
     <symbol id="skull" viewBox="0 0 24 24"><path d="M12 3a7 7 0 0 0-7 7c0 2.5 1.3 4.3 2.5 5.2V19h9v-3.8C17.7 14.3 19 12.5 19 10a7 7 0 0 0-7-7zM9 11h.1M15 11h.1M10 19v-2m4 2v-2"/></symbol>
     <symbol id="circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3l5.5 15.5L4.5 9h15L6.5 18.5z"/></symbol>
     <symbol id="layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5zm-9 9l9 5 9-5m-18 4l9 5 9-5"/></symbol>
+    <symbol id="weapon" viewBox="0 0 24 24"><path d="M2 9h8V7h5v2h4v3H8l-5 3H2zM19 10h4M8 12l-2 5h3l2-5m2 0 1 5 3-1-1-4"/></symbol>
+    <symbol id="bookmark" viewBox="0 0 24 24"><path d="M5 3h14v18l-7-5-7 5z"/></symbol>
+    <symbol id="ammo" viewBox="0 0 24 24"><path d="M4 20V10l3-7 3 7v10zm0-9h6m-6 6h6m4 3V10l3-7 3 7v10zm0-9h6m-6 6h6"/></symbol>
   </svg>
 
   <div id="boot" role="status">
@@ -116,6 +120,7 @@
         <nav aria-label="Разделы">
           <button type="button" data-page="raid"><svg class="icon"><use href="#map"/></svg><span>Рейд</span></button>
           <button type="button" data-page="personal"><svg class="icon"><use href="#quest"/></svg><span>Задачи</span></button>
+          <button type="button" data-page="arsenal"><svg class="icon"><use href="#weapon"/></svg><span>Арсенал</span></button>
           <button type="button" data-page="reference"><svg class="icon"><use href="#book"/></svg><span>Справочник</span></button>
           <button type="button" data-page="assistant" id="nav-ai" hidden><svg class="icon"><use href="#radio"/></svg><span>Радио-ИИ</span></button>
         </nav>
@@ -201,6 +206,7 @@
     </main>
 
     <main id="personal" class="page" hidden></main>
+    <main id="arsenal" class="page" hidden></main>
 
     <main id="reference" class="page" hidden>
       <div class="page-head">

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -38,6 +39,16 @@ func tools() []toolSpec {
 	add("loot_needs", "Какие вещи нужны участникам отряда, включая FIR и временные находки.", "")
 	add("eft_search", "Поиск по русским и английским названиям в справочнике, гайдах и заявках отряда.", "query")
 	add("map_guides", "Справка, ориентиры и задания на карте по её русскому названию, алиасу (gz, streets, eotl) или идентификатору.", "map")
+	add("raid_kits", "До трёх полных комплектов EFT для владельца Штаба по ценам торговцев. Не меняет рейд. Параметры передавай строками.", "")
+	list[len(list)-1].Schema["properties"] = map[string]any{
+		"budget": map[string]any{"type": "string", "pattern": "^[0-9]{1,8}$", "description": "Бюджет в ₽, 0 без лимита. По умолчанию 250000."},
+		"level":  map[string]any{"type": "string", "enum": []string{"1", "2", "3", "4"}},
+		"map":    map[string]any{"type": "string", "maxLength": 80},
+		"style":  map[string]any{"type": "string", "enum": []string{"flex", "push", "range"}},
+		"task":   map[string]any{"type": "string", "enum": []string{"quest", "loot", "pvp"}},
+		"mode":   map[string]any{"type": "string", "enum": []string{"regular", "untar"}},
+		"flea":   map[string]any{"type": "string", "enum": []string{"0", "1"}},
+	}
 	return list
 }
 
@@ -70,6 +81,47 @@ func (s *server) callTool(name string, args map[string]string) (any, string, str
 			}
 		}
 		return map[string]any{"players": items, "season": v.Season}, "", ""
+	case "raid_kits":
+		f := armFilter{Level: 2, Budget: 250000, Map: v.Raid.Map}
+		for k, value := range args {
+			switch k {
+			case "style":
+				f.Style = value
+			case "task":
+				f.Task = value
+			case "mode":
+				f.Mode = value
+			case "budget":
+				n, err := strconv.Atoi(value)
+				if err != nil {
+					return nil, "Укажи бюджет в рублях без пробелов", ""
+				}
+				f.Budget = n
+			case "level":
+				n, err := strconv.Atoi(value)
+				if err != nil || n < 1 || n > 4 {
+					return nil, "Укажи уровень торговцев 1–4", ""
+				}
+				f.Level = n
+			case "flea":
+				if value != "0" && value != "1" {
+					return nil, "Укажи 1 или 0 для барахолки", ""
+				}
+				f.Flea = value == "1"
+			case "map":
+				f.Map = resolveMapAlias(s.Catalog(), value)
+				if f.Map == "" {
+					return nil, "Карта не найдена", ""
+				}
+			default:
+				return nil, "Неизвестный параметр комплекта", ""
+			}
+		}
+		r, err := s.arsenal(s.primaryAdminID(), f)
+		if err != nil {
+			return nil, err.Error(), ""
+		}
+		return map[string]any{"filter": r.Filter, "mode": r.Mode, "updated": r.Updated, "notice": r.Notice, "kits": r.Kits}, "", ""
 	case "eft_search":
 		q := clean(args["query"])
 		if len(args) != 1 || !valid(q, 120) {

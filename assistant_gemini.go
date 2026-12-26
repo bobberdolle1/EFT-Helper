@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/netip"
@@ -22,9 +23,11 @@ type geminiGateway struct {
 }
 
 var (
-	gatewayKey   = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
-	gatewayModel = regexp.MustCompile(`^gemini-[A-Za-z0-9._-]+$`)
-	gatewayHTTP  = &http.Client{
+	errGeminiAccount = errors.New("Google не разрешил запрос. Владельцу нужно проверить первый запуск и условия в приложении Gemini на подключённом аккаунте.")
+	errGeminiKey     = errors.New("ключ шлюза отклонён")
+	gatewayKey       = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+	gatewayModel     = regexp.MustCompile(`^gemini-[A-Za-z0-9._-]+$`)
+	gatewayHTTP      = &http.Client{
 		Timeout: 25 * time.Second,
 		// No ProxyFromEnvironment, connection retries or redirect hops with the bearer key.
 		Transport:     &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10},
@@ -73,7 +76,7 @@ func configuredGateway() *geminiGateway {
 
 // Keep this boundary independent of State and the PC payload. In particular,
 // neither a provider error nor a reasoning/tool message is a player answer.
-func (g *geminiGateway) complete(ctx context.Context, question, mode, mapName string, guides []Hit) (text string, unauthorized bool) {
+func (g *geminiGateway) complete(ctx context.Context, question, mode, mapName string, guides []Hit) (string, error) {
 	prompt, _ := json.Marshal(map[string]any{
 		"question": question, "mode": mode, "map": mapName, "guides": guides,
 	})
@@ -88,22 +91,32 @@ func (g *geminiGateway) complete(ctx context.Context, question, mode, mapName st
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", false
+		return "", errOffline
 	}
 	req.Header.Set("Authorization", "Bearer "+g.key)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := gatewayHTTP.Do(req)
 	if err != nil {
-		return "", false
+		return "", errOffline
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", errGeminiKey
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+		// Login alone may succeed while the provider still requires consent.
+		// Never forward the response body or accept terms on a player's behalf.
+		var detail struct{ Error struct{ Code string } }
+		if resp.StatusCode == http.StatusBadGateway && json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&detail) == nil &&
+			detail.Error.Code == "NATIVE_PRECONDITION_REQUIRED" {
+			return "", errGeminiAccount
+		}
+		return "", errOffline
 	}
 	const maxResponse = 64 << 10
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(data) > maxResponse {
-		return "", false
+		return "", errOffline
 	}
 	var result struct {
 		Error      *json.RawMessage `json:"error"`
@@ -119,13 +132,13 @@ func (g *geminiGateway) complete(ctx context.Context, question, mode, mapName st
 		} `json:"choices"`
 	}
 	if json.Unmarshal(data, &result) != nil || result.Error != nil || result.Incomplete || len(result.Choices) == 0 {
-		return "", false
+		return "", errOffline
 	}
 	choice := result.Choices[0]
 	msg := choice.Message
 	if (choice.Finish != "" && choice.Finish != "stop") || (msg.Role != "" && msg.Role != "assistant") ||
 		len(msg.ToolCalls) != 0 || msg.Refusal != "" || strings.Contains(msg.Content, g.key) {
-		return "", false
+		return "", errOffline
 	}
-	return shortAnswer(msg.Content), false
+	return shortAnswer(msg.Content), nil
 }

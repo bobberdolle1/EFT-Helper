@@ -503,27 +503,20 @@ func truncateRunes(s string, maxLen int) string {
 }
 
 type catalogItem struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	ShortName      string   `json:"shortName"`
-	NormalizedName string   `json:"normalizedName"`
-	Link           string   `json:"link"`
-	WikiLink       string   `json:"wikiLink"`
-	Updated        string   `json:"updated"`
-	LastScan       string   `json:"lastScan"`
-	Width          int      `json:"width"`
-	Height         int      `json:"height"`
-	BasePrice      int      `json:"basePrice"`
-	Avg24hPrice    int      `json:"avg24hPrice"`
-	LastLowPrice   int      `json:"lastLowPrice"`
-	Types          []string `json:"types"`
-	Properties     struct {
-		PropertiesType                                                        string
-		Damage, PenetrationPower, ProjectileCount, Capacity, Class, Hitpoints int
-	} `json:"properties"`
-	BuyFromTrader []struct {
-		Trader, Currency, TaskUnlock string
-		Price, MinTraderLevel        int
+	armItem
+	ShortName      string `json:"shortName"`
+	NormalizedName string `json:"normalizedName"`
+	Link           string `json:"link"`
+	WikiLink       string `json:"wikiLink"`
+	Updated        string `json:"updated"`
+	LastScan       string `json:"lastScan"`
+	BasePrice      int    `json:"basePrice"`
+	Avg24hPrice    int    `json:"avg24hPrice"`
+	LastLowPrice   int    `json:"lastLowPrice"`
+	BuyFromTrader  []struct {
+		Trader, Currency, TaskUnlock              string
+		Price, PriceRUB, MinTraderLevel, BuyLimit int
+		RestockAmount                             *int
 	} `json:"buyFromTrader"`
 }
 
@@ -632,13 +625,22 @@ func (c *catalogImport) items(pre *http.Response) error {
 				if o.Price <= 0 || (o.Currency != "RUB" && o.Currency != "EUR" && o.Currency != "USD") {
 					continue
 				}
-				// BSG announced Peacekeeper's switch to euros in all modes.
-				if o.Trader == "5935c25fb3acc3127c3d8cd9" && o.Currency != "EUR" {
+				if c.s.Season.ID != "" && o.Trader == armPeacekeeper && o.Currency != "EUR" {
 					continue
 				}
 				vendor := c.trader(o.Trader, o.MinTraderLevel, o.TaskUnlock)
 				if vendor == "" {
 					continue
+				}
+				unit := o.PriceRUB
+				if o.Currency == "RUB" {
+					unit = o.Price
+				}
+				if unit > 0 && o.MinTraderLevel >= 1 && o.MinTraderLevel <= 4 && (o.RestockAmount == nil || *o.RestockAmount > 0) {
+					it.Offers = append(it.Offers, armOffer{
+						armQuote: armQuote{Vendor: c.traderName(o.Trader), Level: o.MinTraderLevel, Unit: unit, Price: o.Price, Currency: o.Currency, Limit: o.BuyLimit},
+						Trader:   o.Trader, Unlock: o.TaskUnlock,
+					})
 				}
 				if r.Prices != "" {
 					r.Prices += "; "
@@ -660,6 +662,25 @@ func (c *catalogImport) items(pre *http.Response) error {
 			}
 		}
 
+		if it.Properties.PropertiesType != "" && !slices.Contains(it.Types, "disabled") && !slices.Contains(it.Types, "unLootable") {
+			equip := it.armItem
+			equip.Name, equip.Slug = name, it.NormalizedName
+			equip.Short = ru[it.ShortName]
+			if equip.Short == "" {
+				equip.Short = en[it.ShortName]
+			}
+			if equip.Short == "" {
+				equip.Short = name
+			}
+			if equip.Properties.PropertiesType == "ItemPropertiesWeapon" {
+				equip.Guide = armGuide(en[it.ShortName], equip.Properties.Caliber)
+			}
+			equip.Flea, equip.Scan, equip.UpdatedAt = r.FleaLow, r.FleaScanned, r.Updated
+			if parseErr == nil && updated.UnixMilli() >= c.s.Season.Start {
+				equip.UpdatedAt = updated.Unix()
+			}
+			r.Equipment = &equip
+		}
 		c.itemIndex[id] = len(c.s.rows)
 		c.s.rows = append(c.s.rows, r)
 		return nil
@@ -694,9 +715,14 @@ func (c *catalogImport) items(pre *http.Response) error {
 	if len(c.itemIndex) == 0 {
 		return errors.New("empty item index")
 	}
-	if market.Enabled != nil && !*market.Enabled {
+	c.s.HasArmory = true
+	c.s.MarketClosed = market.Enabled != nil && !*market.Enabled
+	if c.s.MarketClosed {
 		for n := range c.s.rows {
 			c.s.rows[n].FleaLow, c.s.rows[n].FleaAvg, c.s.rows[n].FleaScanned = 0, 0, 0
+			if eq := c.s.rows[n].Equipment; eq != nil {
+				eq.Flea, eq.Scan = 0, 0
+			}
 		}
 	}
 	c.s.ItemsETag = etag

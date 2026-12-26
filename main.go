@@ -86,6 +86,7 @@ func (s *server) background(ctx context.Context) {
 		before := s.idx.current.Load()
 		job, cancel := context.WithTimeout(ctx, 6*time.Minute)
 		err := s.idx.Refresh(job)
+		s.idx.refreshRegularArmory(job)
 		cancel()
 		next := 15 * time.Minute
 		if err != nil {
@@ -222,7 +223,7 @@ func run(ctx context.Context) error {
 	return err
 }
 
-const appVersion = "2.3.0"
+const appVersion = "2.4.0"
 const userAgent = "Shtab/" + appVersion
 
 func main() {

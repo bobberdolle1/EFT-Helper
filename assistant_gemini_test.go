@@ -192,6 +192,32 @@ func TestGeminiBridgeFailover(t *testing.T) {
 	}
 }
 
+func TestGeminiFirstRunRequiresOwnerConsent(t *testing.T) {
+	var ready atomic.Bool
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if ready.Load() {
+			io.WriteString(w, testGeminiReply)
+			return
+		}
+		w.WriteHeader(502)
+		io.WriteString(w, `{"error":{"code":"NATIVE_PRECONDITION_REQUIRED","message":"private diagnostic"}}`)
+	}))
+	defer h.Close()
+	s, lead, buddy := squad(t)
+	s.ai.fallback.Store(&geminiGateway{h.URL, "local-key", "gemini-auto"})
+	if _, err := s.Ask(t.Context(), lead, "Дефицит"); err != errGeminiAccount {
+		t.Fatalf("commander must see the consent hint, got %v", err)
+	}
+	if _, err := s.Ask(t.Context(), buddy, "Дефицит"); err != errOffline {
+		t.Fatalf("account issue leaked to a player: %v", err)
+	}
+	ready.Store(true)
+	s.ai.last[lead] = time.Time{}
+	if text, err := s.Ask(t.Context(), lead, "Дефицит"); err != nil || !strings.Contains(text, "Проверь в клиенте") {
+		t.Fatalf("reserve did not recover without re-pairing: %q, %v", text, err)
+	}
+}
+
 func TestGeminiRejectsRedirectAndRevokedKey(t *testing.T) {
 	var calls atomic.Int32
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
