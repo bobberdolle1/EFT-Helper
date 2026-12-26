@@ -24,6 +24,8 @@ type Player struct {
 	Modifiers     []string      `json:"modifiers,omitempty"`
 	ModifierFlags ModifierFlags `json:"modifierFlags"`
 	RadioOnline   bool          `json:"radioOnline,omitempty"`
+	RadioVersion  string        `json:"radioVersion,omitempty"`
+	RadioAuto     bool          `json:"radioAuto,omitempty"`
 	TrackerLinked bool          `json:"trackerLinked,omitempty"`
 }
 

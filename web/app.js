@@ -211,7 +211,8 @@ function apply(next) {
     next.seasonId === state.seasonId &&
     next.hasMultiInvite === state.hasMultiInvite &&
     next.admin === state.admin &&
-    next.players.every((p, i) => p.radioOnline === state.players[i]?.radioOnline && p.trackerLinked === state.players[i]?.trackerLinked) &&
+    next.players.every((p, i) => p.radioOnline === state.players[i]?.radioOnline && p.radioVersion === state.players[i]?.radioVersion &&
+      p.radioAuto === state.players[i]?.radioAuto && p.trackerLinked === state.players[i]?.trackerLinked) &&
     JSON.stringify(next.positions) === JSON.stringify(state.positions);
   if (unchanged) return;
 
@@ -843,28 +844,36 @@ function revokeInvitesButton() {
 
 function openRadioPairing() {
   const download = () => external('https://github.com/bobberdolle1/EFT-Helper/releases/latest/download/eft-radio-windows.zip', 'Скачать рацию для Windows');
+  const pair = async () => {
+    try {
+      const {token, portalUrl} = await api('radio/token', {});
+      const url = new URL(portalUrl || location.origin);
+      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Проверьте адрес портала');
+      const useMenu = url.origin === 'https://eft.blackwellhub.xyz';
+      const cmd = `powershell -NoProfile -ExecutionPolicy Bypass -File .\\bridge.ps1 -PortalUrl '${url.origin}'`;
+      show('ПОДКЛЮЧЕНИЕ РАЦИИ',
+        download(),
+        text('1. Закройте EFT и распакуйте ZIP. ' + (useMenu
+          ? 'Откройте Radio.cmd → 3 и выберите, включить ли автообновление.'
+          : 'Откройте Терминал в этой папке и выполните команду:')),
+        !useMenu && copyCode('Копировать команду', cmd),
+        text('2. Вставьте токен по запросу и нажмите Enter. Ввод скрыт.'),
+        copyCode('Копировать личный токен', token),
+        small('Токен виден только сейчас. Не отправляйте его друзьям. Если адрес временного туннеля изменится, настройте рацию заново.')
+      );
+    } catch (err) { fail(err); }
+  };
   show('РАЦИЯ НА ИГРОВОМ ПК',
-    text(me.radioOnline ? 'Рация подключена' : 'Рация не в сети', me.radioOnline ? 'good' : 'muted'),
-    text('Рация читает логи EFT и имена снимков. Нажмите PrtScn в игре, чтобы поделиться последней позицией с отрядом. Это не непрерывное слежение.'),
-    small('Ctrl+Alt+1 — машина уехала · 2 — ООН враждебна · 3 — погиб · 4 — сбор · 5 — план Б.'),
-    small('Без доступа к памяти игры и оверлеев. Это сторонняя программа, не гарантия одобрения BattlEye.'),
+    row(badge(me.radioOnline ? 'На связи' : 'Не в сети', me.radioOnline ? 'good' : ''),
+      me.radioVersion && badge(me.radioVersion), me.radioVersion && badge(me.radioAuto ? 'Автообновление' : 'Вручную')),
+    me.radioAuto
+      ? text('Рация проверяет подписанные релизы раз в 6 часов вне игры. Отключить: Radio.cmd → 2.')
+      : text('Уже подключали ПК? Закройте EFT, распакуйте архив и выберите Radio.cmd → 1. Дальше рация обновится сама вне игры. Токен сохранится.'),
     download(),
-    button('Подключить ПК · заменить старый токен', 'radio', async () => {
-      try {
-        const {token, portalUrl} = await api('radio/token', {});
-        const url = new URL(portalUrl || location.origin);
-        if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Проверьте адрес портала');
-        const cmd = `powershell -NoProfile -ExecutionPolicy Bypass -File .\\bridge.ps1 -PortalUrl '${url.origin}'`;
-        show('ПОДКЛЮЧЕНИЕ РАЦИИ',
-          download(),
-          text('1. Распакуйте архив. Откройте Терминал в этой папке и выполните команду:'),
-          copyCode('Копировать команду', cmd),
-          text('2. Вставьте токен по запросу и нажмите Enter. Ввод скрыт.'),
-          copyCode('Копировать личный токен', token),
-          small('Токен виден только сейчас. Не отправляйте его друзьям. Если адрес временного туннеля изменится, настройте рацию заново.')
-        );
-      } catch (err) { fail(err); }
-    }, 'primary'),
+    small('PrtScn — поделиться позицией по имени снимка. Ctrl+Alt+1 — машина уехала · 2 — ООН враждебна · 3 — погиб · 4 — сбор · 5 — план Б.'),
+    small('Рация читает логи EFT без доступа к памяти и оверлеев. Нет гарантии одобрения BattlEye.'),
+    button('Подключить ПК', 'radio', () => confirmAction('Выпустить новый токен?',
+      'Это отключит прежний ПК. Для обновления рации новый токен не нужен.', pair, 'Получить токен'), 'primary'),
     button('Отозвать мой токен', 'cross', async () => {
       try {
         await api('radio/token', undefined, undefined, 'DELETE');

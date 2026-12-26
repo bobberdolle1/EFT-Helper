@@ -331,7 +331,7 @@ func (c *httpRadioClient) Send(ctx context.Context, ev radioEventMsg) error {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+c.token)
-		req.Header.Set("User-Agent", "eft-radio/2.1")
+		req.Header.Set("User-Agent", "eft-radio/"+appVersion)
 
 		resp, err := c.client.Do(req)
 		if err == nil {
@@ -1837,7 +1837,16 @@ func runRadioCompanionWithTransport(ctx context.Context, cfg radioConfig, transp
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		enqueue(radioEventMsg{Type: "heartbeat", TS: time.Now().Unix()})
+		// Label is already accepted by older portals and SSH relays.
+		auto := startRadioUpdates(ctx, logf)
+		heartbeat := func(now time.Time) {
+			label := "v" + appVersion
+			if auto != nil && auto() {
+				label += ":auto"
+			}
+			enqueue(radioEventMsg{Type: "heartbeat", Label: label, Map: parser.CurrentMap(), TS: now.Unix()})
+		}
+		heartbeat(time.Now())
 		ticker := time.NewTicker(cfg.HeartbeatEvery)
 		defer ticker.Stop()
 		for {
@@ -1845,7 +1854,7 @@ func runRadioCompanionWithTransport(ctx context.Context, cfg radioConfig, transp
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				enqueue(radioEventMsg{Type: "heartbeat", Map: parser.CurrentMap(), TS: now.Unix()})
+				heartbeat(now)
 			}
 		}
 	}()

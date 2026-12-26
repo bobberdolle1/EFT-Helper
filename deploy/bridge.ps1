@@ -8,6 +8,9 @@
          .\deploy\bridge.ps1 -Destination user@host [-PortalUrl https://...]
          (also accepts positional user@host for backward compatibility with v2.0!)
       3) Operations & Diagnostics (no more silent black-box .vbs failures!):
+         .\deploy\bridge.ps1 -Menu
+         .\deploy\bridge.ps1 -EnableUpdates
+         .\deploy\bridge.ps1 -DisableUpdates
          .\deploy\bridge.ps1 -Status
          .\deploy\bridge.ps1 -Logs [-Tail 80] [-Follow]
          .\deploy\bridge.ps1 -Stop
@@ -56,6 +59,18 @@ param(
     [Parameter(ParameterSetName = 'Run')]
     [switch]$Foreground,
 
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$AutoUpdate,
+
+    [Parameter(ParameterSetName = 'Updates', Mandatory = $true)]
+    [switch]$EnableUpdates,
+
+    [Parameter(ParameterSetName = 'Manual', Mandatory = $true)]
+    [switch]$DisableUpdates,
+
+    [Parameter(ParameterSetName = 'Menu', Mandatory = $true)]
+    [switch]$Menu,
+
     [Parameter(ParameterSetName = 'Status', Mandatory = $true)]
     [switch]$Status,
 
@@ -74,8 +89,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$folder       = Join-Path $env:LOCALAPPDATA 'EftShtab'
-$exe          = Join-Path $folder 'eft-radio.exe'
+. (Join-Path $PSScriptRoot 'radio-update.ps1')
 $logFile      = Join-Path $folder 'radio.log'
 $stderrLog    = Join-Path $folder 'radio-stderr.log'
 $launcherBat  = Join-Path $folder 'run-radio.cmd'
@@ -83,14 +97,8 @@ $metaFile     = Join-Path $folder 'radio-config.json'
 $startup      = [Environment]::GetFolderPath('Startup')
 $startupVbs   = Join-Path $startup 'EFT Radio.vbs'
 $startupLink  = Join-Path $startup 'EFT Radio.lnk'
-$launcher     = Join-Path $folder 'run-radio.ps1'
-$profileFile  = Join-Path $folder 'radio-settings.dpapi'
-
-function Get-EftRadioProcesses {
-    Get-Process -Name 'eft-radio' -ErrorAction SilentlyContinue | Where-Object {
-        try { $_.Path -eq $exe } catch { $false }
-    }
-}
+$manifestFile = Join-Path $PSScriptRoot 'eft-radio-release.txt'
+$updateSource = Join-Path $PSScriptRoot 'radio-update.ps1'
 
 function Stop-EftRadio {
     param([switch]$RemoveAutostart)
@@ -109,7 +117,7 @@ function Stop-EftRadio {
     }
     if ($RemoveAutostart) {
         # The previous .cmd could contain a plaintext bearer token.
-        foreach ($file in @($startupLink, $startupVbs, $launcherBat, $launcher, $profileFile)) {
+        foreach ($file in @($startupLink, $startupVbs, $launcherBat, $launcher, $profileFile, $updater, $readyFile)) {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
         }
     }
@@ -129,6 +137,12 @@ function Show-EftRadioStatus {
     }
 
     Write-Host "  Binary  : $exe ($(if (Test-Path -LiteralPath $exe) { 'present' } else { 'missing' }))"
+    Write-Host "  Updates : $(if (Test-Path -LiteralPath $updater) { 'automatic' } else { 'manual' })"
+    if (Test-Path -LiteralPath $readyFile) {
+        Write-Host "  Last ready (PID version): $([IO.File]::ReadAllText($readyFile))"
+    }
+    $updateLog = Join-Path $folder 'radio-update.log'
+    if (Test-Path -LiteralPath $updateLog) { Get-Content -LiteralPath $updateLog -Tail 1 -Encoding UTF8 }
     Write-Host "  Autostart: $(if (Test-Path -LiteralPath $startupLink) { 'enabled' } elseif (Test-Path -LiteralPath $startupVbs) { 'legacy (re-run setup)' } else { 'disabled' })"
 
     if (Test-Path -LiteralPath $metaFile) {
@@ -240,12 +254,75 @@ if ($Logs) {
     exit 0
 }
 
-if ($Stop) {
-    Stop-EftRadio -RemoveAutostart
+if ($Menu) {
+    Write-Host 'ШТАБ  /  РАЦИЯ ДЛЯ WINDOWS' -ForegroundColor Cyan
+    Write-Host "Автообновление: $(if ([IO.File]::Exists($updater)) { 'включено' } else { 'выключено' })"
+    Write-Host 'Проверка подписанных версий с GitHub каждые 6 часов. Только при закрытой игре.'
+    if ([IO.File]::Exists($profileFile)) {
+        Write-Host '1  Обновить и включить автообновление, сохранив токен'
+        Write-Host '2  Отключить автообновление'
+    }
+    Write-Host '3  Подключить ПК по новому токену из Telegram (/radio new)'
+    Write-Host '0  Выйти без изменений'
+    switch (Read-Host 'Выберите действие') {
+        '1' { $EnableUpdates = $true }
+        '2' { $DisableUpdates = $true }
+        '3' {
+            $PortalUrl = 'https://eft.blackwellhub.xyz'
+            Write-Host "Адрес: $PortalUrl"
+            switch (Read-Host 'Обновлять автоматически? 1 — да, 2 — нет, 0 — выход') {
+                '1' { $AutoUpdate = $true }
+                '2' { $AutoUpdate = $false }
+                default { exit 0 }
+            }
+        }
+        default { exit 0 }
+    }
+}
+
+New-Item -Path $folder -ItemType Directory -Force | Out-Null
+if ($Stop -or $DisableUpdates) {
+    $lock = Lock-RadioInstall
+    try {
+        if ($Stop) {
+            Stop-EftRadio -RemoveAutostart
+        } else {
+            [IO.File]::Delete($updater)
+            Write-Host 'Автообновление отключено. Рация работает как раньше.'
+        }
+    } finally { $lock.Dispose() }
+    exit 0
+}
+
+if (Test-EftRunning) { throw 'Сначала закройте Escape from Tarkov. Рация не изменена.' }
+if ($EnableUpdates) {
+    if (![IO.File]::Exists($profileFile) -or ![IO.File]::Exists($launcher) -or ![IO.File]::Exists($exe)) {
+        throw 'Нет сохранённого профиля. Выберите пункт 3, чтобы подключить ПК.'
+    }
+    $release = Read-RadioManifest ([IO.File]::ReadAllText($manifestFile))
+    $lock = Lock-RadioInstall
+    $stage = Join-Path $folder 'radio-bootstrap.tmp'
+    try {
+        if ([IO.File]::Exists($readyFile) -and [IO.File]::ReadAllText($readyFile) -match '^\d+ ([0-9.]+)$' -and [version]$Matches[1] -gt $release.Version) {
+            throw 'На ПК уже установлена более новая версия. Скачайте свежий архив.'
+        }
+        [IO.File]::Copy((Join-Path $PSScriptRoot 'eft-radio.exe'), $stage, $true)
+        Assert-RadioHash $release $stage
+        $restart = (Get-FileHash -LiteralPath $exe).Hash -ne $release.Hash -or !(Get-EftRadioProcesses)
+        [IO.File]::WriteAllBytes($updater, [IO.File]::ReadAllBytes($updateSource))
+        if ($restart) { Install-RadioRelease $release $stage 0 }
+        [IO.File]::Delete($rejected)
+        Write-Host "Рация $($release.Version) · автообновление включено. Токен и настройки сохранены." -ForegroundColor Green
+    } finally {
+        try { [IO.File]::Delete($stage) } finally { $lock.Dispose() }
+    }
     exit 0
 }
 
 # --- Validate run mode ---
+if ($AutoUpdate -and ($Foreground -or $NoAutostart)) {
+    throw 'Auto-update requires a background installation with a saved profile.'
+}
 
 $hasSSH    = -not [string]::IsNullOrWhiteSpace($Destination)
 $hasPortal = -not [string]::IsNullOrWhiteSpace($PortalUrl)
@@ -280,11 +357,33 @@ if ($hasPortal) {
 $mode = if ($hasSSH -and $hasPortal) { 'admin+http' } elseif ($hasSSH) { 'admin-ssh' } else { 'friend-http' }
 $sourceExe = Resolve-BinarySource -ExplicitPath $BinaryPath
 
-New-Item -Path $folder -ItemType Directory -Force | Out-Null
-Stop-EftRadio -RemoveAutostart
+if ($Menu -or $AutoUpdate -or [IO.File]::Exists($manifestFile)) {
+    Assert-RadioHash (Read-RadioManifest ([IO.File]::ReadAllText($manifestFile))) $sourceExe
+}
+function Install-EftRadio {
+    if (Test-EftRunning) { throw 'Сначала закройте Escape from Tarkov.' }
+    Stop-EftRadio -RemoveAutostart
 
-if ($sourceExe -ne $exe) {
-    Copy-Item -LiteralPath $sourceExe -Destination $exe -Force
+    if ($sourceExe -ne $exe) {
+        Copy-Item -LiteralPath $sourceExe -Destination $exe -Force
+    }
+    $meta | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $metaFile -Encoding UTF8
+    if ($NoAutostart) { return }
+    # DPAPI binds both the token and its destination to this Windows user.
+    $json = $settings | ConvertTo-Json -Compress
+    $secure = ConvertTo-SecureString -String $json -AsPlainText -Force
+    ConvertFrom-SecureString $secure | Set-Content -LiteralPath $profileFile -Encoding UTF8
+    [IO.File]::WriteAllText($launcher, $launch.ToString(), [Text.UTF8Encoding]::new($true))
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startupLink)
+    $link.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $link.WorkingDirectory = $folder
+    $link.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $launcher + '"'
+    $link.WindowStyle = 7
+    $link.Save()
+    if ($AutoUpdate) {
+        [IO.File]::WriteAllBytes($updater, [IO.File]::ReadAllBytes($updateSource))
+        Write-Host 'Автообновление включено.' -ForegroundColor Green
+    }
 }
 
 # Resolve overrides before changing the working directory for startup.
@@ -318,21 +417,8 @@ $meta = [ordered]@{
     shotsDir      = $ScreenshotsDir
     updatedAt     = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
 }
-$meta | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $metaFile -Encoding UTF8
-
-if (-not $NoAutostart) {
-    # DPAPI binds both the token and its destination to this Windows user.
-    $json = $settings | ConvertTo-Json -Compress
-    $secure = ConvertTo-SecureString -String $json -AsPlainText -Force
-    ConvertFrom-SecureString $secure | Set-Content -LiteralPath $profileFile -Encoding UTF8
-    [IO.File]::WriteAllText($launcher, $launch.ToString(), [Text.UTF8Encoding]::new($true))
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startupLink)
-    $link.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $link.WorkingDirectory = $folder
-    $link.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $launcher + '"'
-    $link.WindowStyle = 7
-    $link.Save()
-}
+$installLock = Lock-RadioInstall
+try { Install-EftRadio } finally { $installLock.Dispose() }
 
 if ($Foreground) {
     Write-Host "[eft-radio] Starting in foreground ($mode)..." -ForegroundColor Cyan

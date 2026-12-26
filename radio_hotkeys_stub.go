@@ -13,6 +13,8 @@ func runRadioHotkeys(ctx context.Context, bindings []radioHotkey, beep bool, log
 	return nil
 }
 
+func startRadioUpdates(context.Context, func(string, ...any)) func() bool { return nil }
+
 func eftDocumentsDir() string { return "" }
 
 func discoverEFTInstallFromRegistry() []string {

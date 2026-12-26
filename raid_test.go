@@ -668,6 +668,14 @@ func TestPrivatePortalMiniAppRadioAndAdmin(t *testing.T) {
 	if request("POST", "radio/event", `{"type":"raid_start","map":"customs"}`, "", "bad-token", nil).Code != 401 {
 		t.Fatal("accepted invalid bearer token")
 	}
+	for _, label := range []string{"v2.6.0:auto", "", "v2.6.0", "not a version"} {
+		r := request("POST", "radio/event", fmt.Sprintf(`{"type":"heartbeat","label":%q}`, label), "", rt.Token, nil)
+		own, other := player(s.View(a), a), player(s.View(b), a)
+		if r.Code != 200 || !own.RadioOnline || own.RadioAuto != (label == "v2.6.0:auto") ||
+			(own.RadioVersion == "v2.6.0") != strings.HasPrefix(label, "v2.") || other.RadioVersion != "" || other.RadioAuto {
+			t.Fatalf("incorrect radio status for %q: own=%+v other=%+v", label, own, other)
+		}
+	}
 	if r := request("POST", "radio/event", `{"type":"map_loading","map":"bigmap"}`, "", rt.Token, nil); r.Code != 200 {
 		t.Fatalf("radio map_loading: %d %s", r.Code, r.Body.String())
 	}

@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -83,6 +84,7 @@ type server struct {
 	undoActors    map[string]bool
 	multiInvites  int
 	radioSeen     map[string]time.Time
+	radioClient   map[string]string
 	radioRaidTS   map[string]int64
 	trackerSet    map[string]bool
 	lastBackup    time.Time
@@ -134,6 +136,7 @@ func openServer(dir string, admins map[int64]bool) (*server, error) {
 		cat:         Catalog{Maps: locations(), Guides: guides()},
 		undoActors:  map[string]bool{},
 		radioSeen:   map[string]time.Time{},
+		radioClient: map[string]string{},
 		radioRaidTS: map[string]int64{},
 		trackerSet:  map[string]bool{},
 		playerRev:   map[string]int64{},
@@ -333,6 +336,9 @@ func (s *server) viewLocked(id string) State {
 		p := &players[i]
 		if seen, ok := s.radioSeen[p.ID]; ok && now.Sub(seen) <= radioOnlineWindow {
 			p.RadioOnline = true
+			if p.ID == id {
+				p.RadioVersion, p.RadioAuto = strings.CutSuffix(s.radioClient[id], ":auto")
+			}
 		}
 		if s.trackerSet[p.ID] {
 			p.TrackerLinked = true
@@ -970,6 +976,7 @@ func (s *server) KickPlayer(adminID, targetID string) (State, error) {
 	delete(s.playerRev, targetID)
 	delete(s.radioRaidTS, targetID)
 	delete(s.radioSeen, targetID)
+	delete(s.radioClient, targetID)
 	delete(s.trackerSet, targetID)
 	s.publish(v, buf)
 	return s.viewLocked(adminID), nil
@@ -1020,6 +1027,9 @@ func (s *server) MintRadioToken(id string) (string, error) {
 	if err = tx.Commit(); err != nil {
 		return "", storage(err)
 	}
+	delete(s.radioSeen, id)
+	delete(s.radioClient, id)
+	s.notifyLocked()
 	return raw, nil
 }
 
@@ -1033,6 +1043,7 @@ func (s *server) RevokeRadioToken(id string) error {
 		return storage(err)
 	}
 	delete(s.radioSeen, id)
+	delete(s.radioClient, id)
 	s.notifyLocked()
 	return nil
 }
@@ -1048,6 +1059,8 @@ func (s *server) whoRadio(rawToken string) string {
 	}
 	return owner
 }
+
+var radioClientLabel = regexp.MustCompile(`^v[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(:auto)?$`)
 
 func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, error) {
 	s.mu.Lock()
@@ -1067,6 +1080,11 @@ func (s *server) IngestRadioEvent(id string, ev RadioEvent) (RadioEventResp, err
 		return RadioEventResp{OK: true, Message: msg, Revision: s.state.Revision}, nil
 	}
 	if evType == "heartbeat" {
+		if radioClientLabel.MatchString(ev.Label) {
+			s.radioClient[id] = ev.Label
+		} else {
+			delete(s.radioClient, id)
+		}
 		s.notifyLocked()
 		return ignore("heartbeat")
 	}

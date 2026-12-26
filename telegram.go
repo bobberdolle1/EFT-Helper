@@ -378,7 +378,7 @@ func (b *tgBot) menu(ctx context.Context) {
 		{"command": "status", "description": "Статус серверов BSG и базы"},
 		{"command": "search", "description": "Поиск по предметам и гайдам"},
 		{"command": "ask", "description": "Задать вопрос помощнику"},
-		{"command": "radio", "description": "Выпустить токен радио (заменит прежний)"},
+		{"command": "radio", "description": "Рация на ПК · статус, обновление и подключение"},
 		{"command": "squad", "description": "Состав отряда и AFK-контроль"},
 		{"command": "help", "description": "Все команды и админка"},
 	}

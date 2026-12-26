@@ -15,7 +15,7 @@ const tgHelp = `Штаб UNTAR · /raid — карточка и кнопки
 
 Сбор: /join иду, /skip пропускаю, /ready готов, /wait не готов. /map Таможня, /launch старт. /plan — общий план. /pin 25 50 Сбор — точка в процентах карты, /unpin код — убрать.
 
-В личке: /web — вход в Штаб (Mini App / 1-клик ссылка). /radio — токен для eft-radio.exe. /me профиль, /name ник, /goal текст. /keys — ключница (+ключ, -ключ, «-» очистить). /quest название — задания и 1-клик лут/ключи. /mods — перки UNTAR (Сезон 2). /ask вопрос — помощник.
+В личке: /web — вход в Штаб (Mini App / 1-клик ссылка). /radio — статус и обновление рации на ПК. /me профиль, /name ник, /goal текст. /keys — ключница (+ключ, -ключ, «-» очистить). /quest название — задания и 1-клик лут/ключи. /mods — перки UNTAR (Сезон 2). /ask вопрос — помощник.
 
 Арсенал в личке: /arsenal — комплекты для карты рейда и список покупок. /arsenal 180000 2 — до 180 000 ₽ у торговцев до LL2.
 
@@ -157,7 +157,7 @@ func (b *tgBot) handle(ctx context.Context, u tgUpdate) {
 	case "invite":
 		p = b.invitePanel(id, arg, s.Admin)
 	case "radio":
-		p = b.radioPanel(id, arg)
+		p = b.radioPanel(id, arg, s)
 	case "status":
 		p = b.statusPanel(ctx, s, !private)
 	case "cultist":
@@ -395,20 +395,43 @@ func (b *tgBot) invitePanel(id, arg string, admin bool) tgPanel {
 	}
 }
 
-func (b *tgBot) radioPanel(id, arg string) tgPanel {
+const radioDownload = "https://github.com/bobberdolle1/EFT-Helper/releases/latest/download/eft-radio-windows.zip"
+const radioDefaultPortal = "https://eft.blackwellhub.xyz"
+
+func (b *tgBot) radioPanel(id, arg string, s State) tgPanel {
 	rh, ok := b.h.(tgRadioHub)
 	if !ok {
 		return tgText("Токены радиостанции не поддерживаются.")
 	}
+	download := tgButton{Text: "Скачать рацию для Windows (ZIP)", URL: radioDownload}
 	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "", "update":
+		status := "Не в сети"
+		if me := player(s, id); me != nil && me.RadioOnline {
+			status = "На связи"
+			if me.RadioVersion != "" {
+				status += " · " + me.RadioVersion
+				if me.RadioAuto {
+					status += " · автообновление включено"
+				} else {
+					status += " · ручное обновление"
+				}
+			}
+		}
+		return tgPanel{
+			text: "Рация на ПК · " + status +
+				"\n\nУже подключена? Закрой EFT, распакуй ZIP, открой Radio.cmd → 1. Дальше рация обновляется сама вне игры. Токен и настройки сохранятся. Отключить: Radio.cmd → 2." +
+				"\n\nПервое подключение или замена ПК: /radio new (отключит прежний токен).\nОтозвать: /radio revoke",
+			rows: [][]tgButton{{download}},
+		}
 	case "revoke":
 		if err := rh.RevokeRadioToken(id); err != nil {
 			return tgText(err.Error())
 		}
-		return tgText("Токен eft-radio.exe отозван. Выпустить новый: /radio")
-	case "":
+		return tgText("Токен eft-radio.exe отозван. Выпустить новый: /radio new")
+	case "new":
 	default:
-		return tgText("/radio — выпустить токен вместо прежнего. /radio revoke — отозвать.")
+		return tgText("/radio — статус и обновление. /radio new — выпустить токен вместо прежнего. /radio revoke — отозвать.")
 	}
 	tok, err := rh.MintRadioToken(id)
 	if err != nil {
@@ -416,16 +439,18 @@ func (b *tgBot) radioPanel(id, arg string) tgPanel {
 	}
 	portal := strings.ReplaceAll(strings.TrimRight(b.portalURL(), "/"), "'", "''")
 	psCmd := fmt.Sprintf(`powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge.ps1 -PortalUrl '%s'`, portal)
-	text := fmt.Sprintf(
-		"Выдан личный токен. Прежний больше не работает. Никому не передавай токен!\n\n1. Скачай и распакуй ZIP на игровом ПК.\n2. Открой PowerShell в папке с bridge.ps1 и eft-radio.exe. Выполни:\n<code>%s</code>\n3. По запросу вставь токен: <code>%s</code>\n\nОтозвать: /radio revoke",
-		html.EscapeString(psCmd), html.EscapeString(tok),
-	)
+	setup := "Открой PowerShell в этой папке и выполни:\n<code>" + html.EscapeString(psCmd) + "</code>"
+	if portal == radioDefaultPortal {
+		setup = "Открой Radio.cmd → 3 и выбери, включить ли автообновление."
+	}
+	text := "Выдан личный токен. Прежний больше не работает. Никому не передавай токен!\n\n1. Распакуй ZIP на игровом ПК, закрой EFT.\n2. " + setup +
+		"\n3. Вставь токен по запросу: <code>" + html.EscapeString(tok) + "</code>\n\nОтозвать: /radio revoke"
 	return tgPanel{
 		text:      text,
 		parseMode: "HTML",
 		protect:   true,
 		rows: [][]tgButton{
-			{{Text: "Скачать радио для Windows (ZIP)", URL: "https://github.com/bobberdolle1/EFT-Helper/releases/latest/download/eft-radio-windows.zip"}},
+			{download},
 			{
 				{Text: "Копировать команду", Copy: &tgCopy{Text: psCmd}},
 				{Text: "Копировать токен", Copy: &tgCopy{Text: tok}},

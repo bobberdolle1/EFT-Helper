@@ -622,8 +622,8 @@ func TestTelegramSelectiveProtectContentAndMiniAppWeb(t *testing.T) {
 		}
 	}
 
-	// 3. /invite, /invite multi, /radio MUST have protect_content=true; /invite revoke MUST NOT.
-	for _, cmd := range []string{"/invite", "/invite multi", "/radio"} {
+	// Secret-bearing replies must be protected; opening radio status must not rotate credentials.
+	for _, cmd := range []string{"/invite", "/invite multi", "/radio new"} {
 		api.reset()
 		b.handle(context.Background(), dmMessageUpdate(99, "Ветер", cmd))
 		call := api.lastCall("sendMessage")
@@ -633,7 +633,7 @@ func TestTelegramSelectiveProtectContentAndMiniAppWeb(t *testing.T) {
 		if prot, _ := call.Body["protect_content"].(bool); !prot {
 			t.Errorf("%s must have protect_content=true", cmd)
 		}
-		if cmd == "/radio" {
+		if cmd == "/radio new" {
 			var bridge, token string
 			for _, row := range extractInlineKeyboard(t, call.Body) {
 				for _, btn := range row {
@@ -649,6 +649,12 @@ func TestTelegramSelectiveProtectContentAndMiniAppWeb(t *testing.T) {
 			if !strings.Contains(bridge, `-File .\bridge.ps1 -PortalUrl 'https://shtab.example.com'`) ||
 				s.whoRadio(token) != lead || strings.Contains(bridge, token) {
 				t.Fatal("expected usable commands with a separate personal token outside PowerShell history")
+			}
+			b.handle(context.Background(), dmMessageUpdate(99, "Ветер", "/radio"))
+			panel := api.lastCall("sendMessage")
+			status, _ := panel.Body["text"].(string)
+			if s.whoRadio(token) != lead || !strings.Contains(status, "Radio.cmd") || strings.Contains(status, token) {
+				t.Fatal("opening the updater should offer migration without replacing or displaying the credential")
 			}
 			b.handle(context.Background(), dmMessageUpdate(99, "Ветер", "/radio revok"))
 			if s.whoRadio(token) != lead {
