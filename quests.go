@@ -7,6 +7,7 @@ import (
 )
 
 // Different instances of a location share the same overview, not their rules.
+// Dynamic ObjectIDs fetched from json.tarkov.dev/{mode}/maps override/extend this table!
 var locationIDs = map[string]string{
 	"55f2d3fd4bdc2d5f408b4567": "factory", "59fc81d786f774390775787e": "factory",
 	"56f40101d2720b2a4d8b45d6": "customs", "5704e3c2d2720bac5b8b4567": "woods",
@@ -17,30 +18,245 @@ var locationIDs = map[string]string{
 	"653e6760052c01c1c805532f": "ground-zero", "65b8d6f5cdde2479cb2a3125": "ground-zero",
 }
 
+// curatedQuestAliases maps normalized RU/EN task names from tarkov.dev onto the curated
+// guide IDs in catalog_guides.go so live UNTAR task objectives enrich & replace stale guides
+// without creating duplicates (e.g., "Оружейник. Часть 1" <-> "gunsmith").
+var curatedQuestAliases = map[string]string{
+	"спасениекрота":           "mole",
+	"savingthemole":           "mole",
+	"первыйвочереди":          "first-in-line",
+	"firstinline":             "first-in-line",
+	"стрельбапобаночкам":      "shooting-cans",
+	"shootingcans":            "shooting-cans",
+	"поконям":                 "burning-rubber",
+	"burningrubber":           "burning-rubber",
+	"роскошнаяжизнь":          "wine",
+	"luxuriouslife":           "wine",
+	"пробапера":               "debut",
+	"debut":                   "debut",
+	"дефицит":                 "shortage",
+	"shortage":                "shortage",
+	"проверканавшивость":      "watch",
+	"backgroundcheck":         "watch",
+	"операцияводолей":         "aquarius",
+	"операцияводолейчасть1":   "aquarius",
+	"операция«водолей»":       "aquarius",
+	"операция«водолей»часть1": "aquarius",
+	"operationaquarius":       "aquarius",
+	"operationaquariuspart1":  "aquarius",
+	"вымогатель":              "extortionist",
+	"theextortionist":         "extortionist",
+	"посылкаизпрошлого":       "delivery",
+	"deliveryfromthepast":     "delivery",
+	"нефтянка":                "tanker",
+	"bpdepot":                 "tanker",
+	"санэпидемнадзор":         "gas-analyzer",
+	"санэпидемнадзорчасть1":   "gas-analyzer",
+	"санэпиднадзорчасть1":     "gas-analyzer",
+	"sanitarystandards":       "gas-analyzer",
+	"sanitarystandardspart1":  "gas-analyzer",
+	"поручение":               "jaeger",
+	"introduction":            "jaeger",
+	"поисковаямиссия":         "convoy",
+	"searchmission":           "convoy",
+	"распродажа":              "sale",
+	"bigsale":                 "sale",
+	"рыболовныеснасти":        "fishing",
+	"fishinggear":             "fishing",
+	"отдыхуморя":              "vacation",
+	"seasidevacation":         "vacation",
+	"бункер":                  "bunker",
+	"бункерчасть1":            "bunker",
+	"thebunker":               "bunker",
+	"thebunkerpart1":          "bunker",
+	"переписьнаселения":       "census",
+	"populationcensus":        "census",
+	"оружейникчасть1":         "gunsmith",
+	"оружейник1":              "gunsmith",
+	"оружейникмр133":          "gunsmith",
+	"gunsmithpart1":           "gunsmith",
+}
+
+func stripQuestPunct(s string) string {
+	return strings.NewReplacer("«", "", "»", "", "\"", "", "'", "", "·", "", ":", "", ",", "").Replace(norm(s))
+}
+
+func matchCuratedQuestID(entry *catalogEntry) string {
+	if entry == nil {
+		return ""
+	}
+	if id, ok := curatedQuestAliases[stripQuestPunct(entry.Title)]; ok {
+		return id
+	}
+	for line := range strings.SplitSeq(entry.Names, "\n") {
+		if id, ok := curatedQuestAliases[stripQuestPunct(line)]; ok {
+			return id
+		}
+	}
+	return ""
+}
+
+func resolveSnapshotMap(snapshot *catalogSnapshot, mapID string) string {
+	if mapID == "" {
+		return ""
+	}
+	if snapshot != nil && len(snapshot.MapIDs) > 0 {
+		if slug, ok := snapshot.MapIDs[mapID]; ok {
+			return slug
+		}
+	}
+	if slug, ok := locationIDs[mapID]; ok {
+		return slug
+	}
+	return normalizeCatalogMap(mapID)
+}
+
+func enrichLocationsFromSnapshot(base []Location, snapshot *catalogSnapshot) []Location {
+	if snapshot == nil || len(snapshot.MapExtracts) == 0 {
+		return base
+	}
+	out := slices.Clone(base)
+	for i := range out {
+		live := snapshot.MapExtracts[out[i].ID]
+		if len(live) == 0 {
+			continue
+		}
+		exits := slices.Clone(out[i].Exits)
+		for _, lex := range live {
+			idx := slices.IndexFunc(exits, func(e Exit) bool { return norm(e.Name) == norm(lex.Name) })
+			if idx >= 0 {
+				if lex.HasPos {
+					exits[idx].X = lex.X
+					exits[idx].Y = lex.Y
+					exits[idx].HasPos = true
+					if exits[idx].Side == "" && lex.Side != "" {
+						exits[idx].Side = lex.Side
+					}
+				}
+			} else if out[i].ID == "end-of-the-line" && lex.HasPos {
+				// Automatically adopt official End of the Line PMC extracts once tarkov.dev publishes them!
+				kind := lex.Kind
+				if kind == "" {
+					kind = "normal"
+				}
+				exits = append(exits, Exit{
+					Name:   lex.Name,
+					Kind:   kind,
+					X:      lex.X,
+					Y:      lex.Y,
+					HasPos: true,
+					Side:   lex.Side,
+				})
+			}
+		}
+		out[i].Exits = exits
+	}
+	return out
+}
+
 func (s *server) loadTasks() {
 	snapshot := s.idx.current.Load()
-	cards := guides()
-	known := map[string]bool{}
-	for _, g := range cards {
-		if g.Kind == "quest" {
-			known[norm(g.Title)] = true
-		}
+	baseGuides := guides()
+	curatedByID := make(map[string]Guide, len(baseGuides))
+	curatedIdx := make(map[string]int, len(baseGuides))
+	cards := make([]Guide, 0, len(baseGuides)+512)
+	for _, g := range baseGuides {
+		curatedByID[g.ID] = g
+		curatedIdx[g.ID] = len(cards)
+		cards = append(cards, g)
 	}
+
+	mapsList := locations()
 	if snapshot.usable(time.Now()) {
+		mapsList = enrichLocationsFromSnapshot(mapsList, snapshot)
 		mode := "Справка обычного PvP, не UNTAR. "
 		if snapshot.Season.ID != "" {
-			mode = "UNTAR Control · "
+			mode = snapshot.Season.label() + " · "
 		}
+		consumedDeliveryPlant := false
 		for i := range snapshot.rows {
 			entry := &snapshot.rows[i]
-			if entry.QuestID == "" || known[norm(entry.Title)] {
+			if entry.QuestID == "" {
 				continue
 			}
-			cards = append(cards, Guide{ID: "eft:" + entry.QuestID, Kind: "quest", Map: locationIDs[entry.MapID], Title: entry.Title, Text: mode + entry.Text, URL: entry.URL, Tags: strings.ReplaceAll(entry.Names, "\n", " ")})
+			mapSlug := resolveSnapshotMap(snapshot, entry.MapID)
+			liveText := mode + entry.Text
+			liveTags := strings.TrimSpace(strings.ReplaceAll(entry.Names, "\n", " "))
+
+			curatedID := matchCuratedQuestID(entry)
+			if curatedID != "" {
+				if idx, ok := curatedIdx[curatedID]; ok {
+					curated := curatedByID[curatedID]
+					mergedText := liveText + "\n\nСовет: " + curated.Text
+					if curatedID == "delivery" {
+						if plant, hasPlant := curatedByID["delivery-plant"]; hasPlant {
+							mergedText += "\n\nЗавод (закладка): " + plant.Text
+							consumedDeliveryPlant = true
+						}
+					}
+					if mapSlug == "" {
+						mapSlug = curated.Map
+					}
+					trader := entry.Trader
+					if trader == "" {
+						trader = curated.Trader
+					}
+					needs := slices.Clone(entry.Needs)
+					if len(needs) == 0 {
+						needs = slices.Clone(curated.Needs)
+					}
+					keys := slices.Clone(entry.Keys)
+					if len(keys) == 0 {
+						keys = slices.Clone(curated.Keys)
+					}
+					url := entry.URL
+					if url == "" {
+						url = curated.URL
+					}
+					// Replace stale hardcoded card in-place with live objectives + curated Russian tip!
+					cards[idx] = Guide{
+						ID:            curated.ID,
+						Kind:          "quest",
+						Map:           mapSlug,
+						Title:         entry.Title,
+						Text:          mergedText,
+						URL:           url,
+						Tags:          strings.TrimSpace(liveTags + " " + curated.Tags),
+						Trader:        trader,
+						MinLevel:      entry.MinLevel,
+						Needs:         needs,
+						Keys:          keys,
+						Prerequisites: slices.Clone(entry.Prerequisites),
+						Unlocks:       slices.Clone(entry.Unlocks),
+					}
+					continue
+				}
+			}
+
+			cards = append(cards, Guide{
+				ID:            "eft:" + entry.QuestID,
+				Kind:          "quest",
+				Map:           mapSlug,
+				Title:         entry.Title,
+				Text:          liveText,
+				URL:           entry.URL,
+				Tags:          liveTags,
+				Trader:        entry.Trader,
+				MinLevel:      entry.MinLevel,
+				Needs:         slices.Clone(entry.Needs),
+				Keys:          slices.Clone(entry.Keys),
+				Prerequisites: slices.Clone(entry.Prerequisites),
+				Unlocks:       slices.Clone(entry.Unlocks),
+			})
+		}
+		if consumedDeliveryPlant {
+			cards = slices.DeleteFunc(cards, func(g Guide) bool { return g.ID == "delivery-plant" })
 		}
 	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cat.Maps = mapsList
 	// Keep already selected objectives visible and removable during patch transitions.
 	for _, p := range s.state.Players {
 		for _, set := range [][]string{p.Tasks, p.Done} {
