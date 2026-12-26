@@ -1,0 +1,22 @@
+[Unit]
+Description=EFT Helper — squad portal and Telegram
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+UMask=0077
+EnvironmentFile=%h/.config/eft-shtab/env
+Environment=GOMEMLIMIT=112MiB GOMAXPROCS=2
+WorkingDirectory=%h/.local/share/eft-shtab
+ExecStartPre=/usr/bin/rm -f %h/.local/share/eft-shtab/control.sock
+ExecStart=%h/.local/bin/eft-shtab
+Restart=always
+RestartSec=8
+MemoryHigh=196M
+MemoryMax=288M
+CPUQuota=80%
+Nice=8
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

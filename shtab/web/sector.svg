@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#0c161b"/><stop offset=".32" stop-color="#36484b"/><stop offset=".66" stop-color="#9e8972"/><stop offset="1" stop-color="#423e37"/>
+    </linearGradient>
+    <radialGradient id="haze"><stop stop-color="#ff9850" stop-opacity=".55"/><stop offset="1" stop-color="#fa9a55" stop-opacity="0"/></radialGradient>
+    <linearGradient id="sun" x2="0" y2="1"><stop stop-color="#ffb766"/><stop offset="1" stop-color="#e76938"/></linearGradient>
+    <linearGradient id="land" x2="0" y2="1"><stop stop-color="#172123"/><stop offset="1" stop-color="#080f12"/></linearGradient>
+    <g id="pine"><path d="M0 0l-7 32 4-2-9 24 6-4-10 26 6-3-13 28 8-3-12 27 9-5-14 32 15-6-6 10 20-6v15h6v-16l19 5-6-11 13 5-9-24 6 3-13-31 6 6-8-27 5 5-12-34 5 4-6-21 4 3z"/></g>
+    <g id="woods">
+      <use xlink:href="#pine" x="6" y="31"/><use xlink:href="#pine" x="30" y="46"/><use xlink:href="#pine" x="63"/><use xlink:href="#pine" x="85" y="25"/><use xlink:href="#pine" x="110" y="11"/><use xlink:href="#pine" x="138" y="39"/><use xlink:href="#pine" x="166" y="16"/><use xlink:href="#pine" x="210" y="7"/><use xlink:href="#pine" x="230" y="39"/><use xlink:href="#pine" x="248" y="20"/><use xlink:href="#pine" x="280"/><use xlink:href="#pine" x="314" y="35"/><use xlink:href="#pine" x="338" y="13"/>
+    </g>
+    <g id="mast" fill="none" stroke="currentColor" stroke-linejoin="round">
+      <path stroke-width="5" d="M-48 420L-13 213l6-182L0 0l7 31 6 182 35 207M-11 164l-73-28 75-8m20 36 73-28-75-8m-19-24L-74 78l65-5m19 31 64-26-65-5M-14 214l-80-24h188l-80 24M-7 36h14"/>
+      <path stroke-width="2.5" d="M-39 372l71-40-59-38 48-31-38-25 30-25-24-24 22-24-21-26 20-22-19-20 18-21-17-23L7 36m32 336-71-40 59-38-48-31 38-25-30-25 24-24-22-24 21-26-20-22 19-20-18-21 17-23L-7 36M-70 77l21 8 9-10 10 15 13-16m-62 61 19 10 9-11 12 16 11-18 17 26m-75 34 19 6 12-8 9 14 16-14 13 22"/>
+      <path stroke-width="4" d="M-74 80v14m148-14v14m-158 45v14m168-14v14m-178 40v14m188-14v14"/>
+    </g>
+    <pattern id="windows" width="19" height="16" patternUnits="userSpaceOnUse"><path fill="#63625a" d="M1 0h8v9H1z"/></pattern>
+    <g id="block"><path d="M0 0h99v150H0zM11-7h34v9H11zM71-3h10v4H71z"/><path fill="url(#windows)" opacity=".55" d="M5 8h85v136H5z"/></g>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h1600v1000H0z"/>
+  <ellipse cx="690" cy="565" rx="725" ry="535" fill="url(#haze)"/>
+  <circle cx="690" cy="517" r="120" fill="url(#sun)"/>
+  <path fill="#d9b393" opacity=".22" d="M344 475l275-5 35 7 162 3-223 6zm565 38-219 10 414 5-79-11zM130 343l461-24-131 13 204 3-369 14zM717 421l329-17 527 21-605-3z"/>
+  <path fill="#c9774b" d="M487 543h480l-198 6H600zm47 20h367l-182 6z"/>
+  <g fill="#282e30"><path d="M764 301q11-4 18 2 4-8 18-10-12 4-17 14-9-7-19-6m38-28q6 0 11 4 6-5 15-5-8 2-15 9zm-81 17q8-1 14 4 4-4 13-3-7 1-13 6z"/></g>
+  <g fill="#585856">
+    <path d="M0 640l110-32 78 8 157-12 75 13 88-10 95 14 70-6 56-23 120-6 192-42 252 63 307-58v211H0z"/>
+    <use xlink:href="#block" transform="translate(275 540) scale(.7)"/><use xlink:href="#block" transform="translate(364 575) scale(.6)"/><use xlink:href="#block" transform="translate(430 569) scale(.75)"/>
+    <path d="M715 623v-56h44v-12h11v13h62v-63h5v-31h4v31h11v-32h4v32h5v40h43v-60h28v91h43v54z"/>
+    <path stroke="#585856" stroke-width="3" d="M777 596V464h6v132m-92-118 91-25 60 25H690v-4h152m-150 7v40" fill="none"/>
+  </g>
+  <g fill="#414748">
+    <use xlink:href="#block" transform="translate(41 540)"/><use xlink:href="#block" transform="translate(140 483) scale(1.2)"/>
+    <use xlink:href="#block" transform="translate(405 597)"/><use xlink:href="#block" transform="translate(508 562) scale(.8)"/>
+    <path d="M551 685v-70h75v-53h9v-18h4v18h3v48h46v-20h15v12h19v13h69v-30h102v-23h240v124z"/>
+    <path d="M576 567l11-188h17l9 188zM518 566l6-131h16l8 131z"/><path stroke="#a88b75" stroke-width="10" d="M587 396h17m-18 22h19m-81 28h16m-17 16h18"/>
+    <path fill="#343d3d" opacity=".4" d="M591 383q-25-24 31-41 19-30 118-20 53-11 189 14l-101 7-14-2-128 8-62 11-23 23z"/>
+  </g>
+  <path fill="#333c3d" d="M0 598l179 31 250 5 114 28 156 7 303-47 598-43v289H0z"/>
+  <g fill="#303a3a"><use xlink:href="#woods" transform="translate(364 590) scale(.56)"/><use xlink:href="#woods" transform="translate(537 638) scale(.25)"/><use xlink:href="#woods" transform="translate(680 616) scale(.4)"/><use xlink:href="#woods" transform="translate(794 575) scale(.6)"/></g>
+  <use xlink:href="#mast" transform="translate(415 495) scale(.48)" color="#303638"/>
+  <use xlink:href="#mast" transform="translate(110 245) scale(1.18)" color="#1c2528"/>
+  <g fill="none" stroke="#212a2c" stroke-width="1.7">
+    <path d="M-60 328l83 28q211 238 356 184 118 68 159 88M-69 385l80 40q190 188 364 143l120 58M-77 430l76 59q186 113 371 106l100 36M197 356q135 176 254 184l167 97M209 425q120 135 246 143l96 53M221 489q98 96 239 106l95 39"/>
+  </g>
+  <g fill="#202b2c"><use xlink:href="#woods" transform="translate(240 606) scale(.8)"/><use xlink:href="#woods" transform="translate(480 675) scale(.5)"/><use xlink:href="#woods" transform="translate(844 616) scale(.75)"/></g>
+  <path fill="url(#land)" d="M0 636l65-7 237 73 127 18 209 23 166-17 132-30 200-35 464-52v391H0z"/>
+  <g fill="#121d20"><use xlink:href="#woods" transform="translate(-31 530) scale(1.2)"/><use xlink:href="#woods" transform="translate(801 599) scale(1.5)"/><use xlink:href="#woods" transform="translate(1342 404) scale(2.1)"/></g>
+  <path fill="#10191a" d="M228 713h660v13H228zm105 12h27v142h-27zm226 0h27v142h-27zm230 0h27v142h-27z"/>
+  <path stroke="#10191a" stroke-width="3" fill="none" d="M280 704h612m-58 10v-63l-22-10h-14m-140 73v-58l-22-10h-14m-115 68v-53l-17-7h-13"/>
+  <path fill="#0a1013" d="M0 720l219 2 210 83 274-8 265-107 632-64v374H0z"/>
+  <g fill="#0a1013"><use xlink:href="#woods" transform="translate(-14 534) scale(1.85)"/><use xlink:href="#woods" transform="translate(759 646) scale(1.05)"/></g>
+</svg>

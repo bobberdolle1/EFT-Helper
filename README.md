@@ -1,5 +1,37 @@
 # 🎮 EFT Helper Bot
 
+## «План Б» — штаб отряда
+
+Новая версия находится в `shtab/` и не требует Python, Ollama или старой базы.
+В личке бота: `/raid` — состав и цели, `/invite` — одноразовая ссылка для друга,
+`/web` — вход на карту, `/help` — команды. Администратор отряда и закрытой
+группы привязывает её через `/bind`. Каждый сам подтверждает условия выхода в игре.
+
+Сборка с Go 1.26: из `shtab/` выполнить `go test ./...`, затем
+`GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 go build -o ../dist/eft-shtab .`.
+Для установки на Linux с пользовательским systemd и доступом по SSH задайте в корневом
+`.env` только ваши `BOT_TOKEN` и `ADMIN_IDS`. Выполните из `shtab/`
+`node deploy/install.mjs user@host http://LAN-IP:8765` (Node 22+). Не запускайте
+одновременно два бота с одним токеном. Сервис `eft-shtab` хранит SQLite и ежедневные
+копии за неделю в `~/.local/share/eft-shtab`. По умолчанию портал — для доверенной
+локальной сети. Не открывайте порт HTTP в интернет. Необязательный `eft-share` —
+временный HTTPS-адрес через Docker и Cloudflare Quick Tunnel; актуальная ссылка в `/web`.
+Для автозапуска туннеля добавьте к установке `--share`. Команды Telegram поступают
+напрямую, независимо от туннеля. Если перед флагом указан `socks5h://host:port`, нужны также
+`systemd-socket-activate` и `netcat-openbsd`. Не передавайте код из `/web` другим игрокам.
+Код проекта — MIT; у карт [отдельные авторы и лицензии](shtab/web/maps/credits.html).
+
+Для MCP по stdio настройте в клиенте команду
+`ssh -T -oBatchMode=yes user@host .local/bin/eft-shtab mcp`.
+Доступны только чтение рейда, списка лута, поиск и справка по картам.
+Для `/ask` запустите на своём ПК `go run . bridge user@host` из `shtab/`
+с авторизованным `omp` и SSH по ключу. На Windows для автозапуска соберите
+`go build -o ../dist/eft-radio.exe .` и вызовите `deploy/bridge.ps1 user@host`.
+С вопросом модели передаются игровые отметки, имена и релевантные подсказки.
+Отключение моста не останавливает отряд.
+
+## Архивный Python-бот
+
 > Профессиональный Telegram-бот для игроков Escape from Tarkov с AI-ассистентом и автоматической загрузкой данных
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)

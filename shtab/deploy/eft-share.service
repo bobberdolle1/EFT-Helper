@@ -1,0 +1,19 @@
+[Unit]
+Description=EFT Helper — temporary HTTPS preview for friends
+After=eft-shtab.service
+Wants=eft-shtab.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/.local/share/eft-shtab
+EnvironmentFile=%h/.config/eft-shtab/share-env
+UMask=0077
+ExecStartPre=-/usr/bin/docker rm -f eft-shtab-preview
+ExecStart=%h/.local/bin/eft-share
+ExecStop=-/usr/bin/docker stop -t 3 eft-shtab-preview
+ExecStopPost=/usr/bin/rm -f public-url
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=default.target

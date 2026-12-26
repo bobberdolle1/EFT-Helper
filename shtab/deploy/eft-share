@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Do not route other services through the preview or modify existing tunnels.
+edge=()
+if [[ -n ${HTTPS_PROXY:-} ]]; then
+    # cloudflared's edge dialer does not use HTTPS_PROXY. Keep the TLS
+    # connection end-to-end, forwarding only this process's TCP stream.
+    systemd-socket-activate --listen=127.0.0.1:17844 -a --inetd \
+        nc -X 5 -x "${HTTPS_PROXY#*://}" region1.v2.argotunnel.com 7844 &
+    listener=$!
+    trap 'kill "$listener" 2>/dev/null || true' EXIT
+    edge=(--edge 127.0.0.1:17844)
+fi
+docker run --rm --name eft-shtab-preview --network host --memory=96m --cpus=0.4 \
+    --security-opt=no-new-privileges --cap-drop=ALL --read-only \
+    -e HTTPS_PROXY -e NO_PROXY \
+    cloudflare/cloudflared:latest tunnel "${edge[@]}" --protocol http2 --url "$PORTAL_URL" 2>&1 |
+while IFS= read -r line; do
+    if [[ $line =~ https://[a-z0-9-]+\.trycloudflare\.com ]]; then
+        address=${BASH_REMATCH[0]}
+    elif [[ $line == *'Registered tunnel connection'* && -n ${address:-} ]]; then
+        printf '%s\n' "$address" > public-url.tmp
+        mv public-url.tmp public-url
+        echo 'Temporary HTTPS URL available via /web'
+    elif [[ $line == *' ERR '* ]]; then
+        printf '%s\n' "$line"
+    fi
+done
