@@ -395,15 +395,16 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
       bar.replaceChildren();
       return;
     }
-    if (!floors.includes(activeFloor)) activeFloor = floors[0];
+    if (activeFloor && !floors.includes(activeFloor)) activeFloor = '';
+    const choices = [{value: '', label: 'Все'}, ...floors.map(f => ({value: f, label: f}))];
     bar.hidden = false;
-    bar.replaceChildren(...floors.map(f => {
+    bar.replaceChildren(...choices.map(({value, label}) => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.textContent = f;
-      b.setAttribute('aria-pressed', String(f === activeFloor));
+      b.textContent = label;
+      b.setAttribute('aria-pressed', String(value === activeFloor));
       b.onclick = () => {
-        activeFloor = f;
+        activeFloor = value;
         renderFloors(map);
         renderPins();
         renderGps();
@@ -539,6 +540,7 @@ export function createAtlas({place, select, list, external, selectExit, hoverExi
     const mapChanged = !location || location.id !== map.id || location.image !== map.image;
     if (mapChanged) {
       location = map;
+      activeFloor = '';
       setPlacing(false);
       expand(false);
       pointers.clear();

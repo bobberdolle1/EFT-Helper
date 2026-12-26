@@ -614,3 +614,59 @@ func TestMCPReadOnlyAndAliases(t *testing.T) {
 		t.Fatal("responded to notification")
 	}
 }
+
+func TestSquadNeedSearchAliasesAndPinFloor(t *testing.T) {
+	s, lead, buddy := squad(t)
+	move(t, s, lead, Action{Kind: "join", On: true})
+	move(t, s, lead, Action{Kind: "need", Value: "Аптечка Salewa", Count: 2, On: true})
+	move(t, s, lead, Action{Kind: "need", Value: "Gas analyzer", Count: 3, On: true})
+	move(t, s, buddy, Action{Kind: "need", Value: "Secure Flash drive", Count: 2, On: true})
+	move(t, s, buddy, Action{Kind: "need", Value: "Morphine injector", Count: 4, On: true})
+	move(t, s, lead, Action{Kind: "need", Value: "Spark plug", Count: 1, On: true})
+
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{"Салева", "Аптечка Salewa → Ветер"},
+		{"Salewa", "Аптечка Salewa → Ветер"},
+		{"Газоанализатор", "Gas analyzer → Ветер"},
+		{"газан", "Gas analyzer → Ветер"},
+		{"Флешка", "Secure Flash drive → Дым"},
+		{"флэшка", "Secure Flash drive → Дым"},
+		{"Морфий", "Morphine injector → Дым"},
+		{"Свеча", "Spark plug → Ветер"},
+	}
+	for _, tc := range cases {
+		hits := s.Search(tc.query)
+		found := false
+		for _, h := range hits {
+			if h.Title == tc.want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("Search(%q) did not include squad need %q; got %+v", tc.query, tc.want, hits)
+		}
+	}
+
+	// Ensure unrelated query does not spuriously match squad needs.
+	for _, h := range s.Search("Газоанализатор") {
+		if strings.Contains(h.Title, "Salewa") || strings.Contains(h.Title, "Flash") {
+			t.Errorf("Search(Газоанализатор) matched unrelated need: %+v", h)
+		}
+	}
+
+	// Verify builtinMapBounds fallback includes end-of-the-line matching locations.go.
+	b := defaultMapBounds("end-of-the-line")
+	if b == nil || b.Rotation != 180 || b.Bounds != [2][2]float64{{400, -400}, {-400, 400}} {
+		t.Fatalf("unexpected defaultMapBounds(end-of-the-line): %+v", b)
+	}
+
+	// Verify manual pin preserves floor tag passed via Action.Items[0].
+	v := move(t, s, lead, Action{Kind: "pin", Value: "Враг наверху", Extra: "enemy", X: 42.5, Y: 61.0, Items: []string{"2 этаж"}})
+	if len(v.Raid.Pins) != 1 || v.Raid.Pins[0].Floor != "2 этаж" || v.Raid.Pins[0].Kind != "enemy" {
+		t.Fatalf("expected pin with floor '2 этаж' and kind 'enemy', got %+v", v.Raid.Pins)
+	}
+}

@@ -660,3 +660,29 @@ func TestRunRadioCompanionEndToEnd(t *testing.T) {
 	<-done
 	t.Fatalf("timed out waiting for full event pipeline; received: %+v", rec.snapshot())
 }
+
+func TestParseRadioArgsPortalAndURLAlias(t *testing.T) {
+	t.Setenv("EFT_PORTAL_URL", "")
+	t.Setenv("EFT_RADIO_TOKEN", "")
+	t.Setenv("EFT_SSH_HOST", "")
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"portal double dash", []string{"--portal", "https://portal.example", "--token", "tok123"}, "https://portal.example"},
+		{"portal single dash", []string{"-portal", "http://192.168.0.236:8765", "-token", "tok123"}, "http://192.168.0.236:8765"},
+		{"url double dash alias", []string{"--url", "https://alias.example", "--token", "tok123"}, "https://alias.example"},
+		{"url single dash alias", []string{"-url", "https://alias2.example", "-token", "tok123"}, "https://alias2.example"},
+	}
+	for _, tc := range cases {
+		cfg, err := parseRadioArgs(tc.args)
+		if err != nil {
+			t.Fatalf("%s: parseRadioArgs(%v) failed: %v", tc.name, tc.args, err)
+		}
+		if cfg.PortalURL != tc.want || cfg.Token != "tok123" {
+			t.Fatalf("%s: got portal=%q token=%q, want portal=%q token=tok123", tc.name, cfg.PortalURL, cfg.Token, tc.want)
+		}
+	}
+}

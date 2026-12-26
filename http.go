@@ -21,40 +21,154 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 //go:embed web
 var web embed.FS
+
+// needAliasGroups maps common Tarkov RU/EN item names and slang onto shared
+// canonical concepts so squad-need search works regardless of language or
+// surrounding words (e.g. "Салева" <-> "Аптечка Salewa", "Газоанализатор" <-> "Gas analyzer",
+// "Флешка" <-> "Secure Flash drive").
+var needAliasGroups = [][]string{
+	{"salewa", "салева", "салевы", "салеву", "салеве"},
+	{"gasanalyzer", "gasan", "газан", "газоанализатор", "газоанализатора", "газоанализаторы", "анализаторгазов"},
+	{"flashdrive", "secureflashdrive", "флешка", "флэшка", "флешки", "флэшки", "флешку", "флэшку", "флешнакопитель", "флэшнакопитель"},
+	{"ledx", "ледекс", "ледх"},
+	{"morphine", "морфий", "морфия", "морфием", "морфин"},
+	{"sparkplug", "свечазажигания", "свечизажигания", "свеча", "свечи", "свечей", "карбюратор"},
+	{"gpu", "graphicscard", "видеокарта", "видюха", "видяха", "графическаякарта"},
+	{"tushonka", "beefstew", "тушенка", "тушенки", "тушенку", "говядина"},
+	{"iskra", "искра", "искры", "искру"},
+	{"intelligence", "разведданные", "разведка"},
+	{"corrugatedhose", "гофрированныйшланг", "шланг", "шланги"},
+	{"carbattery", "автомобильныйаккумулятор", "автоаккумулятор", "аккумулятор"},
+	{"tankbattery", "танковыйаккумулятор"},
+	{"bolts", "болты", "болт", "болтов"},
+	{"screwnuts", "гайки", "гайка", "гаек"},
+	{"nails", "гвозди", "гвоздь", "гвоздей"},
+	{"bitcoin", "биткоин", "биток"},
+	{"defibrillator", "дефибриллятор", "дефик"},
+	{"ophthalmoscope", "офтальмоскоп"},
+	{"dryfuel", "сухоегорючее"},
+	{"medtools", "мединструменты", "медицинскиеинструменты"},
+}
+
+func tokenizeNeed(text string) []string {
+	raw := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	out := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		if k := catalogKey(tok); k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func needAliasConceptMask(text string, allowPrefix bool) uint64 {
+	ck := catalogKey(text)
+	if ck == "" {
+		return 0
+	}
+	tokens := tokenizeNeed(text)
+	var mask uint64
+	for gi, group := range needAliasGroups {
+		if gi >= 64 {
+			break
+		}
+		matched := false
+		for _, alias := range group {
+			if ck == alias || (utf8.RuneCountInString(alias) >= 6 && strings.Contains(ck, alias)) {
+				matched = true
+				break
+			}
+			for _, tok := range tokens {
+				if tok == alias || (allowPrefix && utf8.RuneCountInString(tok) >= 5 && strings.HasPrefix(alias, tok)) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if matched {
+			mask |= 1 << uint(gi)
+		}
+	}
+	return mask
+}
+
+func matchSquadNeed(n Need, qNorm, qKey string, qTokens []string, qMask uint64, snap *catalogSnapshot) bool {
+	if strings.Contains(norm(n.Item), qNorm) {
+		return true
+	}
+	itemKey := catalogKey(n.Item)
+	if qKey != "" && itemKey != "" {
+		if strings.Contains(itemKey, qKey) {
+			return true
+		}
+		if len(qTokens) > 1 {
+			allTokens := true
+			for _, tok := range qTokens {
+				if !strings.Contains(itemKey, tok) {
+					allTokens = false
+					break
+				}
+			}
+			if allTokens {
+				return true
+			}
+		}
+	}
+	if qMask != 0 && (needAliasConceptMask(n.Item, false)&qMask) != 0 {
+		return true
+	}
+	// Cross-match RU/EN names via live Tarkov.dev catalog when available.
+	if snap != nil && qKey != "" && utf8.RuneCountInString(qKey) >= 3 {
+		exactItem := ""
+		if utf8.RuneCountInString(itemKey) >= 3 {
+			exactItem = "\n" + itemKey + "\n"
+		}
+		for i := range snap.rows {
+			r := &snap.rows[i]
+			if r.ItemID == "" {
+				continue
+			}
+			sameItem := (n.ItemID != "" && r.ItemID == n.ItemID) || (exactItem != "" && strings.Contains(r.Names, exactItem))
+			if sameItem && strings.Contains(r.Names, qKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func (s *server) Search(query string) []Hit {
 	q := norm(query)
 	if q == "" {
 		return nil
 	}
-	var result []Hit
-	alias := func(name string) string {
-		switch norm(name) {
-		case "салева", "салевы", "салеву", "salewa":
-			return "salewa"
-		case "газан", "газоанализатор", "gasanalyzer", "gasan":
-			return "gasanalyzer"
-		case "флешка", "флэшка", "flashdrive", "secureflashdrive":
-			return "flashdrive"
-		case "ледекс", "ледх", "ledx":
-			return "ledx"
-		case "морфий", "morphine":
-			return "morphine"
-		case "карбюратор", "sparkplug", "свеча", "свечазажигания":
-			return "sparkplug"
+	qKey := catalogKey(query)
+	qTokens := tokenizeNeed(query)
+	qMask := needAliasConceptMask(query, true)
+	var snap *catalogSnapshot
+	if s.idx != nil {
+		if cur := s.idx.current.Load(); cur != nil && cur.usable(time.Now()) {
+			snap = cur
 		}
-		return norm(name)
 	}
+	var result []Hit
 	s.mu.RLock()
 	players := s.state.Players
 	s.mu.RUnlock()
 	for _, p := range players {
 		for _, n := range p.Needs {
-			if !strings.Contains(norm(n.Item), q) && alias(n.Item) != alias(q) {
+			if !matchSquadNeed(n, q, qKey, qTokens, qMask, snap) {
 				continue
 			}
 			text := fmt.Sprintf("Нужно ещё %d · в рейде отмечено %d", n.Count, n.Found)

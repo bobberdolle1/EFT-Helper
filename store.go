@@ -1239,6 +1239,7 @@ var builtinMapBounds = map[string]MapBounds{
 	"factory":           {Bounds: [2][2]float64{{77, -64.5}, {-65.5, 67.4}}, Rotation: 90},
 	"labs":              {Bounds: [2][2]float64{{-80, -477}, {-287, -193}}, Rotation: 270},
 	"terminal":          {Bounds: [2][2]float64{{463, -580}, {-433, 475}}, Rotation: 180},
+	"end-of-the-line":   {Bounds: [2][2]float64{{400, -400}, {-400, 400}}, Rotation: 180},
 }
 
 func defaultMapBounds(mapID string) *MapBounds {

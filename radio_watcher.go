@@ -254,6 +254,7 @@ func parseRadioArgs(args []string) (radioConfig, error) {
 	fs := flag.NewFlagSet("radio", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&cfg.PortalURL, "portal", cfg.PortalURL, "EFT Helper portal URL")
+	fs.StringVar(&cfg.PortalURL, "url", cfg.PortalURL, "Alias for -portal (EFT Helper portal URL)")
 	fs.StringVar(&cfg.Token, "token", cfg.Token, "Personal radio bearer token")
 	fs.StringVar(&cfg.SSHHost, "ssh", cfg.SSHHost, "Optional SSH destination user@host for admin relay")
 	fs.StringVar(&cfg.LogsDir, "logs-dir", cfg.LogsDir, "Override EFT Logs directory")

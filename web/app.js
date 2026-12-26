@@ -721,7 +721,7 @@ async function openRadioPairing() {
           const {token, portalUrl} = await api('radio/token', {});
           const url = portalUrl || location.origin;
           const psCmd = `.\\deploy\\bridge.ps1 -PortalUrl "${url}" -Token "${token}"`;
-          const exeCmd = `.\\eft-radio.exe radio --url "${url}" --token "${token}"`;
+          const exeCmd = `.\\eft-radio.exe radio --portal "${url}" --token "${token}"`;
           show('EFT-RADIO // ГОТОВО К ЗАПУСКУ',
             el('div', 'callout untar', 'Токен показан один раз. Запустите команду ниже в PowerShell на игровом ПК:'),
             small('Автозапуск через скрипт (Windows):'),
@@ -1366,7 +1366,7 @@ const atlas = createAtlas({
   external,
   select: pinInfo,
   place: (x, y, floor) => canManage()
-    ? edit('pin', 'Подпись метки для отряда', '', 64, {x, y})
+    ? edit('pin', 'Подпись метки для отряда', '', 64, floor ? {x, y, items: [floor]} : {x, y})
     : notify('Ставить метки могут участники рейда.'),
   list: () => show('МЕТКИ ОТРЯДА', ...(raid.pins || []).map((p, i) => button(`${i + 1} · ${p.label}`, 'pin', () => pinInfo(p)))),
   selectExit: ex => {
